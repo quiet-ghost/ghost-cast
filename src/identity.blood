@@ -1,0 +1,118 @@
+namespace ghost_cast
+
+pub const TARGET: str = "linux-x86_64"
+
+/// The version alone decides the channel, so nothing at runtime can change it.
+@derive(Copy, Eq, Show)
+pub enum Channel {
+    Local,
+    Dev,
+    Stable,
+}
+
+pub fn Channel.name(c: Channel) -> str {
+    match c {
+        .Local => "local",
+        .Dev => "dev",
+        .Stable => "stable",
+    }
+}
+
+/// Command and directory name. It differs per channel so installs sit side by side.
+pub fn Channel.app(c: Channel) -> str {
+    match c {
+        .Local => "ghost-cast-local",
+        .Dev => "ghost-cast-dev",
+        .Stable => "ghost-cast",
+    }
+}
+
+pub fn Channel.title(c: Channel) -> str {
+    match c {
+        .Local => "Ghost Cast Local",
+        .Dev => "Ghost Cast Dev",
+        .Stable => "Ghost Cast",
+    }
+}
+
+/// `build` is the dev number. Stable and local versions leave it at 0.
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub channel: Channel,
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub build: u64,
+}
+
+// At most 9 digits, so a number can't overflow.
+priv fn version_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 9 || (text.len() > 1 && text.starts_with("0")) {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' {
+            return .None
+        }
+        n = n * 10 + (digit - '0').to_u64()
+    }
+    .Some(n)
+}
+
+pub fn Version.parse(text: str) -> Option<Version> {
+    if text == "0.0.0-local" {
+        return .Some(Version { channel: .Local, major: 0, minor: 0, patch: 0, build: 0 })
+    }
+    if text.starts_with("0.0.0-dev.") {
+        let build = version_number(text[10..text.len()])?
+        if build == 0 {
+            return .None
+        }
+        return .Some(Version { channel: .Dev, major: 0, minor: 0, patch: 0, build })
+    }
+    let parts = text.split(".")
+    if parts.len() != 3 {
+        return .None
+    }
+    let major = version_number(parts[0])?
+    let minor = version_number(parts[1])?
+    let patch = version_number(parts[2])?
+    if major == 0 && minor == 0 && patch == 0 {
+        return .None
+    }
+    .Some(Version { channel: .Stable, major, minor, patch, build: 0 })
+}
+
+pub fn Version.text(v: Version) -> str {
+    match v.channel {
+        .Local => "0.0.0-local",
+        .Dev => "0.0.0-dev.${v.build}",
+        .Stable => "${v.major}.${v.minor}.${v.patch}",
+    }
+}
+
+/// Channels have no order between them, so this is false across channels.
+pub fn Version.is_newer(v: Version, than: Version) -> bool {
+    if v.channel != than.channel {
+        return false
+    }
+    if v.major != than.major {
+        return v.major > than.major
+    }
+    if v.minor != than.minor {
+        return v.minor > than.minor
+    }
+    if v.patch != than.patch {
+        return v.patch > than.patch
+    }
+    v.build > than.build
+}
+
+/// The line `--version` prints. The updater and launcher compare it exactly.
+pub fn Version.identity(v: Version) -> str {
+    let app = v.channel.app()
+    let version = v.text()
+    "$app $version $TARGET"
+}

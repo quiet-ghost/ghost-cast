@@ -1,0 +1,415 @@
+namespace ghost_cast
+
+pub const MANIFEST_MAX: u64 = 65_536
+pub const SIGNATURE_MAX: u64 = 4_096
+
+/// An installed copy: ROOT holds versions/ and the state files.
+pub struct Layout {
+    pub root: str,
+}
+
+/// What an update trusts. Callers pass the compiled-in values; tests pass their own.
+pub struct Source {
+    pub feed: str,
+    pub keys: str,
+    pub own: Version,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Check,
+    Stage,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    UpToDate,
+    Available { version: Version },
+    Staged { version: Version },
+    AlreadyStaged { version: Version },
+    Skipped { version: Version },
+}
+
+@derive(Eq, Show)
+pub enum UpdateError {
+    NotConfigured,
+    NotInstalled,
+    Busy,
+    BadSignature,
+    Refused { refusal: Refusal },
+    TooBig { what: str },
+    WrongSize,
+    WrongHash,
+    WrongIdentity { got: str },
+    NothingToRollBack,
+    Tool { why: str },
+    Io { why: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    Off,
+    Notify,
+    Auto,
+}
+
+pub fn Outcome.message(o: Outcome) -> str {
+    match o {
+        .UpToDate => "Up to date",
+        .Available { version } => "Version ${version.text()} is available",
+        .Staged { version } => "Version ${version.text()} is ready. It starts next time",
+        .AlreadyStaged { version } => "Version ${version.text()} is already ready. It starts next time",
+        .Skipped { version } => "Skipped version ${version.text()}: it was rejected here",
+    }
+}
+
+pub fn UpdateError.message(e: UpdateError) -> str {
+    match e {
+        .NotConfigured => "Updates are off in this build",
+        .NotInstalled => "This is not an installed copy. Install a package first",
+        .Busy => "Another update is running",
+        .BadSignature => "The update's signature does not match. Nothing changed",
+        .Refused { refusal } => "Update refused: ${refusal.message()}",
+        .TooBig { what } => "The $what is too big",
+        .WrongSize => "The download has the wrong size",
+        .WrongHash => "The download does not match its checksum",
+        .WrongIdentity { got } => "The downloaded program reports the wrong version: $got",
+        .NothingToRollBack => "There is no earlier version to go back to",
+        .Tool { why } => why.clone(),
+        .Io { why } => why.clone(),
+    }
+}
+
+pub fn Source.is_configured(s: Source) -> bool {
+    !s.feed.is_empty() && !s.keys.trim().is_empty()
+}
+
+/// Finds ROOT only when the program runs from ROOT/versions/<own version>/<own app>.
+pub fn Layout.find(self_path: str, own: Version) -> Option<Layout> {
+    let version = own.text()
+    let app = own.channel.app()
+    let suffix = "/versions/$version/$app"
+    if !self_path.ends_with(suffix) || self_path.len() == suffix.len() {
+        return .None
+    }
+    .Some(Layout { root: self_path[0..self_path.len() - suffix.len()].clone() })
+}
+
+/// The version a state file names. Anything that is not a release version counts as absent.
+pub fn Layout.version_in(l: Layout, name: str) -> Option<Version> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(text) = read_optional("${l.root}/$name")? else {
+        return .None
+    }
+    match Version.parse(text.trim()) {
+        .Some(v) if v.channel != .Local => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn Layout.is_rejected(l: Layout, v: Version) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(text) = read_optional("${l.root}/rejected")? else {
+        return false
+    }
+    let wanted = v.text()
+    for line in std.text.split_whitespace(text) {
+        if line == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        _ => ?
+    }
+}
+
+priv fn write_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "$line\n"
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn add_rejected(l: Layout, v: Version) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if l.is_rejected(v)? {
+        return
+    }
+    let path = "${l.root}/rejected"
+    let text = match read_optional(path)? {
+        .Some(old) => old.clone(),
+        .None => "",
+    }
+    if !text.is_empty() && !text.ends_with("\n") {
+        text.push("\n")
+    }
+    text.push("${v.text()}\n")
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind is .File
+}
+
+priv fn clear_tree(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.remove_tree(path)?
+    }
+}
+
+// Staging is scratch, so a failed cleanup must not replace the update's own result.
+priv fn clear_quietly(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        clear_tree(path)?
+    } catch {
+        // The next update clears staging again and fails there if it still can't.
+        std.sys.IoError { kind, path: failed } => std.sys.Stdio.eprintln("could not clear staging: $kind: $failed"),
+    }
+}
+
+priv fn io_failure(kind: std.sys.IoKind, path: str) -> UpdateError {
+    if kind is .WouldBlock {
+        .Busy
+    } else {
+        .Io { why: "$kind: $path" }
+    }
+}
+
+/// Checks the feed and, for `.Stage`, leaves a verified version pending for the next start.
+pub fn update(source: Source, self_path: str, action: Action) -> Outcome needs { Tools, std.sys.Fs, std.sys.Stdio } fails { UpdateError } {
+    if !source.is_configured() {
+        fail .NotConfigured
+    }
+    let .Some(layout) = Layout.find(self_path, source.own) else {
+        fail .NotInstalled
+    }
+    try {
+        std.sys.Fs.with_lock("${layout.root}/update.lock", .ExclusiveNonBlocking) { => update_locked(source, layout, action)? }?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        _ => ?
+    }
+}
+
+priv fn update_locked(source: Source, layout: Layout, action: Action) -> Outcome needs { Tools, std.sys.Fs, std.sys.Stdio } fails { UpdateError } {
+    let staging = "${layout.root}/staging"
+    try {
+        clear_tree(staging)?
+        std.sys.Fs.make_dir_all(staging)?
+        defer clear_quietly(staging)
+        update_steps(source, layout, action, staging)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        ToolError.Missing { tool } => fail UpdateError.Tool { why: "$tool is not installed" },
+        ToolError.Failed { what } => fail UpdateError.Tool { why: what.clone() },
+        _ => ?
+    }
+}
+
+priv fn update_steps(source: Source, layout: Layout, action: Action, staging: str) -> Outcome needs { Tools, std.sys.Fs } fails { UpdateError, ToolError, std.sys.IoError } {
+    let manifest = fetch_manifest(source, staging)?
+    let version = manifest.version
+    let own = source.own
+    let pending = layout.version_in("pending")?
+    let baseline = match pending {
+        .Some(p) if p.is_newer(own) => p,
+        _ => own,
+    }
+    if !offers_newer(manifest, baseline)? {
+        if pending == .Some(version) {
+            return .AlreadyStaged { version }
+        }
+        return .UpToDate
+    }
+    if layout.is_rejected(version)? {
+        return .Skipped { version }
+    }
+    if action == .Check {
+        return .Available { version }
+    }
+    stage(source.feed, layout, manifest, staging)?
+    .Staged { version }
+}
+
+// The signature is checked before a single byte of the manifest is parsed.
+priv fn fetch_manifest(source: Source, staging: str) -> Manifest needs { Tools, std.sys.Fs } fails { UpdateError, ToolError, std.sys.IoError } {
+    let name = Manifest.file_name(source.own.channel)
+    let path = "$staging/$name"
+    let signature = "$path.minisig"
+    Tools.download("${source.feed}/$name", path, MANIFEST_MAX)?
+    Tools.download("${source.feed}/$name.minisig", signature, SIGNATURE_MAX)?
+    check_limit(path, MANIFEST_MAX, "manifest")?
+    check_limit(signature, SIGNATURE_MAX, "signature")?
+    let trusted = for key in std.text.split_whitespace(source.keys) {
+        if Tools.is_signed_by(path, signature, key)? {
+            break true
+        }
+    } else {
+        false
+    }
+    if !trusted {
+        fail UpdateError.BadSignature
+    }
+    parse_manifest(path, source.own.channel)?
+}
+
+priv fn check_limit(path: str, max: u64, what: str) needs { std.sys.Fs } fails { UpdateError, std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.len > max {
+        fail UpdateError.TooBig { what: what.clone() }
+    }
+}
+
+priv fn parse_manifest(file: str, channel: Channel) -> Manifest needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        let text = std.sys.Fs.read_text(file)?
+        Manifest.parse(text, channel)?
+    } catch {
+        std.Malformed { .. } => fail UpdateError.Refused { refusal: Refusal.Malformed { why: "the manifest is not text" } },
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        e => fail UpdateError.Refused { refusal: e }
+    }
+}
+
+priv fn offers_newer(manifest: Manifest, baseline: Version) -> bool fails { UpdateError } {
+    try {
+        manifest.is_newer(baseline)?
+    } catch {
+        e => fail UpdateError.Refused { refusal: e }
+    }
+}
+
+priv fn stage(feed: str, layout: Layout, manifest: Manifest, staging: str) needs { Tools, std.sys.Fs } fails { UpdateError, ToolError, std.sys.IoError } {
+    let version = manifest.version
+    let archive = "$staging/${manifest.artifact}"
+    Tools.download("$feed/${manifest.artifact}", archive, manifest.size)?
+    if std.sys.Fs.stat(archive)?.len != manifest.size {
+        fail UpdateError.WrongSize
+    }
+    if Tools.sha256(archive)? != manifest.sha256 {
+        fail UpdateError.WrongHash
+    }
+    let unpacked = "$staging/unpacked"
+    std.sys.Fs.make_dir_all(unpacked)?
+    Tools.unpack(archive, unpacked)?
+    let got = Tools.identity("$unpacked/${version.channel.app()}")?
+    if got != version.identity() {
+        fail UpdateError.WrongIdentity { got }
+    }
+    Tools.flush(unpacked)?
+    let versions = "${layout.root}/versions"
+    let target = "$versions/${version.text()}"
+    // A working current version is never replaced, even when an older copy is running.
+    if layout.version_in("current")? != .Some(version) || !is_file("$target/${version.channel.app()}")? {
+        clear_tree(target)?
+        std.sys.Fs.rename(unpacked, target)?
+    }
+    Tools.flush(versions)?
+    write_line("${layout.root}/pending", version.text())?
+}
+
+/// Rejects the current version and makes the previous one pending.
+pub fn rollback(own: Version, self_path: str) -> Version needs { std.sys.Fs } fails { UpdateError } {
+    let .Some(layout) = Layout.find(self_path, own) else {
+        fail .NotInstalled
+    }
+    try {
+        std.sys.Fs.with_lock("${layout.root}/update.lock", .ExclusiveNonBlocking) { => rollback_locked(layout)? }?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        _ => ?
+    }
+}
+
+priv fn rollback_locked(layout: Layout) -> Version needs { std.sys.Fs } fails { UpdateError } {
+    try {
+        let .Some(current) = layout.version_in("current")? else {
+            fail UpdateError.NothingToRollBack
+        }
+        let .Some(previous) = layout.version_in("previous")? else {
+            fail UpdateError.NothingToRollBack
+        }
+        let program = "${layout.root}/versions/${previous.text()}/${previous.channel.app()}"
+        if previous == current || layout.is_rejected(previous)? || !std.sys.Fs.exists(program)? {
+            fail UpdateError.NothingToRollBack
+        }
+        add_rejected(layout, current)?
+        write_line("${layout.root}/pending", previous.text())?
+        previous
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failure(kind, path),
+        _ => ?
+    }
+}
+
+/// Marks this version as good by ending its trial. Another version's trial is left alone.
+pub fn confirm(layout: Layout, own: Version) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "${layout.root}/trial"
+    let .Some(text) = read_optional(path)? else {
+        return
+    }
+    if text.starts_with("${own.text()} ") {
+        std.sys.Fs.remove(path)?
+        flush_dir(layout.root)
+    }
+}
+
+// Without this a power cut could bring the trial back. A failure must not stop the start.
+priv fn flush_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { kind, path: failed } => std.sys.Stdio.eprintln("could not flush to disk: $kind: $failed"),
+    }
+}
+
+pub fn Policy.name(p: Policy) -> str {
+    match p {
+        .Off => "off",
+        .Notify => "notify",
+        .Auto => "auto",
+    }
+}
+
+pub fn Policy.parse(text: str) -> Option<Policy> {
+    match text {
+        "off" => .Some(.Off),
+        "notify" => .Some(.Notify),
+        "auto" => .Some(.Auto),
+        _ => .None,
+    }
+}
+
+pub fn Policy.default_for(channel: Channel) -> Policy {
+    if channel == .Dev {
+        .Auto
+    } else {
+        .Notify
+    }
+}
+
+/// The policy in <config>/updates. A file that cannot be understood never downloads anything.
+pub fn read_policy(config_dir: str, channel: Channel) -> Policy needs { std.sys.Fs } {
+    try {
+        match read_optional("$config_dir/updates")? {
+            .Some(text) => Policy.parse(text.trim()) ?? .Notify,
+            // read_optional also answers .None for a file that is not text.
+            .None => if std.sys.Fs.exists("$config_dir/updates")? {
+                .Notify
+            } else {
+                Policy.default_for(channel)
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => .Notify,
+    }
+}
+
+pub fn write_policy(config_dir: str, policy: Policy) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(config_dir)?
+    write_line("$config_dir/updates", policy.name())?
+}

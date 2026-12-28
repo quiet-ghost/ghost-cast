@@ -1,0 +1,44 @@
+# Private research, planning and ops notes. Never published.
+/docs/
+
+# Build and package output
+/build/
+/dist/
+/target/
+*.o
+*.a
+*.so
+*.dll
+*.exe
+*.pdb
+
+# Blood local stores and caches
+/.blood/
+/.blood-store/
+*.k2
+
+# Secrets and signing keys. Public keys (*.pub) are fine to track.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+/secrets/
+
+# Recordings and local captures
+*.mkv
+*.mp4
+*.flv
+*.mov
+/captures/
+
+# Editors, OS and local tools
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+.direnv/

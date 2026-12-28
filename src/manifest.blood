@@ -1,0 +1,145 @@
+namespace ghost_cast
+
+priv const MANIFEST_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824
+
+/// What the updater needs from a manifest that passed every check.
+@derive(Eq, Show)
+pub struct Manifest {
+    pub version: Version,
+    pub artifact: str,
+    pub size: u64,
+    pub sha256: str,
+}
+
+@derive(Eq, Show)
+pub enum Refusal {
+    Malformed { why: str },
+    WrongApp { got: str },
+    WrongChannel { got: str },
+    WrongTarget { got: str },
+    Downgrade { offered: str, installed: str },
+}
+
+pub fn Refusal.message(r: Refusal) -> str {
+    match r {
+        .Malformed { why } => "The update manifest is not valid: $why.",
+        .WrongApp { got } => "The update is for another app: $got.",
+        .WrongChannel { got } => "The update is from another channel: $got.",
+        .WrongTarget { got } => "The update is for another system: $got.",
+        .Downgrade { offered, installed } => "The offered version $offered is older than $installed.",
+    }
+}
+
+priv struct ManifestFields {
+    schema: u64,
+    app: str,
+    channel: str,
+    target: str,
+    version: str,
+    commit: str,
+    artifact: str,
+    size: u64,
+    sha256: str,
+}
+
+// Takes exactly one JSON document and requires every field with its type.
+priv fn manifest_fields(text: str) -> ManifestFields fails { Refusal } {
+    try {
+        let bytes = std.bytes.of_str(text)
+        let stream = std.json.Cursor.new(bytes)
+        let .Some(doc) = stream.next_doc()? else { fail Refusal.Malformed { why: "empty file" } }
+        if !stream.at_end() {
+            fail Refusal.Malformed { why: "text after the JSON object" }
+        }
+        ManifestFields {
+            schema: doc.field("schema")?.as_u64()?,
+            app: doc.field("app")?.as_str()?,
+            channel: doc.field("channel")?.as_str()?,
+            target: doc.field("target")?.as_str()?,
+            version: doc.field("version")?.as_str()?,
+            commit: doc.field("commit")?.as_str()?,
+            artifact: doc.field("artifact")?.as_str()?,
+            size: doc.field("size")?.as_u64()?,
+            sha256: doc.field("sha256")?.as_str()?,
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail Refusal.Malformed { why: "bad or missing JSON at byte $at" }
+        _ => ?
+    }
+}
+
+priv fn manifest_is_hex(text: str, length: u64, upper: bool) -> bool {
+    if text.len() != length {
+        return false
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit = c >= '0' && c <= '9'
+        let lower_letter = c >= 'a' && c <= 'f'
+        let upper_letter = upper && c >= 'A' && c <= 'F'
+        if !(digit || lower_letter || upper_letter) {
+            return false
+        }
+    }
+    true
+}
+
+/// Call only on text whose signature is already verified.
+pub fn Manifest.parse(text: str, channel: Channel) -> Manifest fails { Refusal } {
+    let fields = manifest_fields(text)?
+    if fields.schema != 1 {
+        fail .Malformed { why: "unknown schema" }
+    }
+    if fields.app != channel.app() {
+        fail .WrongApp { got: fields.app.clone() }
+    }
+    if fields.channel != channel.name() {
+        fail .WrongChannel { got: fields.channel.clone() }
+    }
+    if fields.target != TARGET {
+        fail .WrongTarget { got: fields.target.clone() }
+    }
+    let .Some(version) = Version.parse(fields.version) else { fail .Malformed { why: "bad version" } }
+    if version.channel != channel {
+        fail .WrongChannel { got: version.channel.name() }
+    }
+    if !fields.commit.is_empty() && !manifest_is_hex(fields.commit, 40, true) {
+        fail .Malformed { why: "bad commit" }
+    }
+    // An exact name also keeps path separators out of the download URL and file path.
+    if fields.artifact != archive_name(version) {
+        fail .Malformed { why: "unexpected archive name" }
+    }
+    if fields.size == 0 || fields.size > MANIFEST_MAX_ARCHIVE_BYTES {
+        fail .Malformed { why: "archive size out of range" }
+    }
+    if !manifest_is_hex(fields.sha256, 64, false) {
+        fail .Malformed { why: "bad sha256" }
+    }
+    Manifest { version, artifact: fields.artifact.clone(), size: fields.size, sha256: fields.sha256.clone() }
+}
+
+/// True when newer than `baseline`, false when equal. An older offer is refused.
+pub fn Manifest.is_newer(m: Manifest, baseline: Version) -> bool fails { Refusal } {
+    if m.version == baseline {
+        return false
+    }
+    if m.version.channel != baseline.channel {
+        fail .WrongChannel { got: m.version.channel.name() }
+    }
+    if !m.version.is_newer(baseline) {
+        fail .Downgrade { offered: m.version.text(), installed: baseline.text() }
+    }
+    true
+}
+
+pub fn Manifest.file_name(channel: Channel) -> str {
+    let app = channel.app()
+    "$app-$TARGET.json"
+}
+
+pub fn archive_name(v: Version) -> str {
+    let app = v.channel.app()
+    let version = v.text()
+    "$app-$version-$TARGET.tar.gz"
+}

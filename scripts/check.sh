@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run every check. Stops at the first failure.
+set -euo pipefail
+unset CDPATH
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." >/dev/null && pwd -P)"
+cd -- "$root"
+
+die() {
+    printf 'check: %s\n' "$1" >&2
+    exit 1
+}
+
+step() {
+    printf '== %s\n' "$1"
+}
+
+step 'private folders stay out of git'
+git check-ignore -q --no-index docs/probe || die "docs/ is not ignored by git"
+private="$(git ls-files --cached --others --exclude-standard -- docs reports research_notes)"
+if [[ -n $private ]]; then
+    printf '%s\n' "$private" >&2
+    die "private files are tracked or not ignored"
+fi
+
+shopt -s nullglob
+scripts=(scripts/*.sh packaging/linux/*.sh tests/*.sh)
+
+step 'shell syntax'
+for script in "${scripts[@]}"; do
+    bash -n "$script"
+done
+
+step 'shellcheck'
+if command -v shellcheck >/dev/null; then
+    shellcheck "${scripts[@]}"
+elif [[ ${CI-} == true ]]; then
+    die "shellcheck is missing"
+else
+    printf 'skipped: shellcheck is not installed\n'
+fi
+
+step 'actionlint'
+if command -v actionlint >/dev/null; then
+    actionlint
+else
+    printf 'skipped: actionlint is not installed\n'
+fi
+
+step 'blood check'
+blood check
+step 'blood lint'
+blood lint
+step 'blood test'
+blood test
+
+step 'update tests'
+bash tests/update.sh

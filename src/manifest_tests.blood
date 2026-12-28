@@ -1,0 +1,164 @@
+namespace ghost_cast
+
+priv const PARSE_CASE_JSON: str = r#"{"schema":1,"app":"ghost-cast-dev","channel":"dev","target":"linux-x86_64","version":"0.0.0-dev.12","commit":"","artifact":"ghost-cast-dev-0.0.0-dev.12-linux-x86_64.tar.gz","size":123,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#
+
+priv const PARSE_CASE_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn parse_case_with(from: str, to: str) -> str {
+    PARSE_CASE_JSON.replace(from, to)
+}
+
+priv fn parse_case_refusal(text: str) -> Option<Refusal> {
+    try {
+        let _ = Manifest.parse(text, .Dev)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+}
+
+priv fn parse_case_malformed(text: str) -> bool {
+    parse_case_refusal(text) is .Some(.Malformed { .. })
+}
+
+priv fn parse_case_version(text: str) -> Version {
+    Version.parse(text) ?? Version { channel: .Local, major: 0, minor: 0, patch: 0, build: 0 }
+}
+
+priv fn parse_case_newer(baseline: str) -> Result<bool, Refusal> {
+    try {
+        let manifest = Manifest.parse(PARSE_CASE_JSON, .Dev)?
+        manifest.is_newer(parse_case_version(baseline))?
+    }
+}
+
+test "a good manifest parses" {
+    let manifest = Manifest.parse(PARSE_CASE_JSON, .Dev)?
+    assert manifest.version.text() == "0.0.0-dev.12"
+    assert manifest.artifact == "ghost-cast-dev-0.0.0-dev.12-linux-x86_64.tar.gz"
+    assert manifest.size == 123
+    assert manifest.sha256 == PARSE_CASE_SHA
+}
+
+test "a stable manifest with a commit parses" {
+    let text = r#"{"schema":1,"app":"ghost-cast","channel":"stable","target":"linux-x86_64","version":"1.2.3","commit":"0123456789abcdef0123456789abcdef01234567","artifact":"ghost-cast-1.2.3-linux-x86_64.tar.gz","size":1,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#
+    let manifest = Manifest.parse(text, .Stable)?
+    assert manifest.version.text() == "1.2.3"
+}
+
+test "space around the object is fine" {
+    assert parse_case_refusal(" \n${PARSE_CASE_JSON}\n ") is .None
+}
+
+test "broken JSON and trailing text are malformed" {
+    assert parse_case_malformed("")
+    assert parse_case_malformed("  \n")
+    assert parse_case_malformed("[]")
+    assert parse_case_malformed("12")
+    assert parse_case_malformed("{}")
+    assert parse_case_malformed(PARSE_CASE_JSON.replace("}", ""))
+    assert parse_case_malformed("x${PARSE_CASE_JSON}")
+    assert parse_case_malformed("${PARSE_CASE_JSON}x")
+    assert parse_case_malformed("${PARSE_CASE_JSON} {}")
+    assert parse_case_malformed("${PARSE_CASE_JSON}}")
+}
+
+test "every field is required" {
+    for field in [
+        r#""schema":1,"#,
+        r#""app":"ghost-cast-dev","#,
+        r#""channel":"dev","#,
+        r#""target":"linux-x86_64","#,
+        r#""version":"0.0.0-dev.12","#,
+        r#""commit":"","#,
+        r#""artifact":"ghost-cast-dev-0.0.0-dev.12-linux-x86_64.tar.gz","#,
+        r#""size":123,"#,
+        r#","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef""#,
+    ] {
+        assert parse_case_malformed(parse_case_with(field, ""))
+    }
+}
+
+test "wrong field types are malformed" {
+    assert parse_case_malformed(parse_case_with(r#""schema":1"#, r#""schema":"1""#))
+    assert parse_case_malformed(parse_case_with(r#""app":"ghost-cast-dev""#, r#""app":1"#))
+    assert parse_case_malformed(parse_case_with(r#""channel":"dev""#, r#""channel":null"#))
+    assert parse_case_malformed(parse_case_with(r#""target":"linux-x86_64""#, r#""target":[]"#))
+    assert parse_case_malformed(parse_case_with(r#""version":"0.0.0-dev.12""#, r#""version":12"#))
+    assert parse_case_malformed(parse_case_with(r#""commit":"""#, r#""commit":null"#))
+    assert parse_case_malformed(parse_case_with(r#""size":123"#, r#""size":"123""#))
+    assert parse_case_malformed(parse_case_with(r#""size":123"#, r#""size":-1"#))
+    assert parse_case_malformed(parse_case_with(r#""size":123"#, r#""size":1.5"#))
+    assert parse_case_malformed(parse_case_with(r#""size":123"#, r#""size":99999999999999999999"#))
+}
+
+test "other schemas, versions and commits are malformed" {
+    assert parse_case_malformed(parse_case_with(r#""schema":1"#, r#""schema":2"#))
+    assert parse_case_malformed(parse_case_with(r#""version":"0.0.0-dev.12""#, r#""version":"0.0.0-dev.012""#))
+    assert parse_case_malformed(parse_case_with(r#""commit":"""#, r#""commit":"abc123""#))
+}
+
+test "another app, channel or target is refused" {
+    let app = parse_case_with(r#""app":"ghost-cast-dev""#, r#""app":"ghost-cast""#)
+    assert parse_case_refusal(app) == Option.Some(Refusal.WrongApp { got: "ghost-cast" })
+    let channel = parse_case_with(r#""channel":"dev""#, r#""channel":"stable""#)
+    assert parse_case_refusal(channel) == Option.Some(Refusal.WrongChannel { got: "stable" })
+    let target = parse_case_with(r#""target":"linux-x86_64""#, r#""target":"linux-aarch64""#)
+    assert parse_case_refusal(target) == Option.Some(Refusal.WrongTarget { got: "linux-aarch64" })
+}
+
+test "a version from another channel is refused" {
+    let text = parse_case_with(r#""version":"0.0.0-dev.12""#, r#""version":"1.2.3""#)
+    assert parse_case_refusal(text) == Option.Some(Refusal.WrongChannel { got: "stable" })
+}
+
+test "the archive name must be exact" {
+    let name = "ghost-cast-dev-0.0.0-dev.12-linux-x86_64.tar.gz"
+    assert parse_case_malformed(parse_case_with(name, "../$name"))
+    assert parse_case_malformed(parse_case_with(name, "sub/$name"))
+    assert parse_case_malformed(parse_case_with(name, "ghost-cast-dev-0.0.0-dev.13-linux-x86_64.tar.gz"))
+    assert parse_case_malformed(parse_case_with(name, "ghost-cast-0.0.0-dev.12-linux-x86_64.tar.gz"))
+}
+
+test "the archive size is 1 byte to 1 GiB" {
+    assert parse_case_malformed(parse_case_with(r#""size":123"#, r#""size":0"#))
+    assert parse_case_refusal(parse_case_with(r#""size":123"#, r#""size":1"#)) is .None
+    assert parse_case_refusal(parse_case_with(r#""size":123"#, r#""size":1073741824"#)) is .None
+    assert parse_case_malformed(parse_case_with(r#""size":123"#, r#""size":1073741825"#))
+}
+
+test "sha256 is 64 lower-case hex digits" {
+    assert parse_case_malformed(parse_case_with(PARSE_CASE_SHA, "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"))
+    assert parse_case_malformed(parse_case_with(PARSE_CASE_SHA, "0123456789abcdef"))
+    assert parse_case_malformed(parse_case_with(PARSE_CASE_SHA, "${PARSE_CASE_SHA}0"))
+    assert parse_case_malformed(parse_case_with(PARSE_CASE_SHA, "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    assert parse_case_malformed(parse_case_with(PARSE_CASE_SHA, ""))
+}
+
+test "newer, equal and older offers" {
+    assert parse_case_newer("0.0.0-dev.11") is .Ok(true)
+    assert parse_case_newer("0.0.0-dev.9") is .Ok(true)
+    assert parse_case_newer("0.0.0-dev.12") is .Ok(false)
+    let older = match parse_case_newer("0.0.0-dev.13") {
+        .Err(.Downgrade { offered, installed }) => offered == "0.0.0-dev.12" && installed == "0.0.0-dev.13",
+        _ => false,
+    }
+    assert older
+}
+
+test "a baseline from another channel is refused" {
+    assert parse_case_newer("1.0.0") is .Err(.WrongChannel { .. })
+}
+
+test "feed file names" {
+    assert Manifest.file_name(.Dev) == "ghost-cast-dev-linux-x86_64.json"
+    assert Manifest.file_name(.Stable) == "ghost-cast-linux-x86_64.json"
+    assert archive_name(parse_case_version("1.2.3")) == "ghost-cast-1.2.3-linux-x86_64.tar.gz"
+}
+
+test "refusals explain themselves" {
+    let malformed = Refusal.Malformed { why: "bad sha256" }
+    assert malformed.message() == "The update manifest is not valid: bad sha256."
+    let older = Refusal.Downgrade { offered: "1.0.0", installed: "1.1.0" }
+    assert older.message() == "The offered version 1.0.0 is older than 1.1.0."
+}

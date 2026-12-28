@@ -1,0 +1,277 @@
+namespace ghost_cast
+
+priv const TEST_ROOT: str = "/prefix/lib/ghost-cast-dev"
+priv const TEST_PROGRAM: str = "/prefix/lib/ghost-cast-dev/versions/0.0.0-dev.5/ghost-cast-dev"
+priv const GOOD_SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const OTHER_SHA: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+// Files stand in for the outside world: /feed is the server, a signature is the
+// name of the key that made it, and an archive is its program's identity line.
+pub layer FakeTools: Tools needs { std.sys.Fs } {
+    fn download(url: str, to: str, max_bytes: u64) fails { ToolError } {
+        try {
+            let name = std.path.file_name_view(url) ?? ""
+            let text = std.sys.Fs.read_text("/feed/$name")?
+            std.sys.write_text(to, text)?
+        } catch {
+            _ => fail ToolError.Failed { what: "download failed" }
+        }
+    }
+
+    fn is_signed_by(file: str, signature: str, key: str) -> bool {
+        let signer = std.sys.Fs.read_text(signature) ?? ""
+        signer.trim() == key
+    }
+
+    fn sha256(path: str) -> str {
+        GOOD_SHA.clone()
+    }
+
+    fn unpack(archive: str, into: str) fails { ToolError } {
+        try {
+            let text = std.sys.Fs.read_text(archive)?
+            std.sys.write_text("$into/ghost-cast-dev", text)?
+        } catch {
+            _ => fail ToolError.Failed { what: "unpack failed" }
+        }
+    }
+
+    fn identity(program: str) -> str {
+        let text = std.sys.Fs.read_text(program) ?? ""
+        text.trim().clone()
+    }
+
+    fn flush(path: str) {}
+}
+
+priv fn dev(build: u64) -> Version {
+    Version { channel: .Dev, major: 0, minor: 0, patch: 0, build }
+}
+
+priv fn test_source() -> Source {
+    Source { feed: "https://feed.test", keys: "KEY1 KEY2", own: dev(5) }
+}
+
+priv fn install_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$TEST_ROOT/versions/0.0.0-dev.5")?
+    std.sys.Fs.make_dir_all("/feed")?
+    std.sys.write_text(TEST_PROGRAM, "ghost-cast-dev 0.0.0-dev.5 linux-x86_64\n")?
+    set_state("current", "0.0.0-dev.5\n")?
+}
+
+priv fn set_state(name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$TEST_ROOT/$name", text)?
+}
+
+priv fn state_text(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$TEST_ROOT/$name") ?? "absent"
+}
+
+priv fn publish(build: u64, key: str, sha256: str, program: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let version = dev(build)
+    let artifact = archive_name(version)
+    let name = Manifest.file_name(.Dev)
+    let manifest = "{\"schema\":1,\"app\":\"ghost-cast-dev\",\"channel\":\"dev\",\"target\":\"linux-x86_64\",\"version\":\"${version.text()}\",\"commit\":\"\",\"artifact\":\"$artifact\",\"size\":${program.len()},\"sha256\":\"$sha256\"}"
+    std.sys.write_text("/feed/$artifact", program)?
+    std.sys.write_text("/feed/$name", manifest)?
+    std.sys.write_text("/feed/$name.minisig", key)?
+}
+
+priv fn publish_good(build: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    publish(build, "KEY1", GOOD_SHA, "ghost-cast-dev 0.0.0-dev.$build linux-x86_64\n")?
+}
+
+priv fn update_error(source: Source) -> Option<UpdateError> needs { Tools, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let _ = update(source, TEST_PROGRAM, .Stage)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "updates are off when nothing is configured" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        let source = Source { feed: "", keys: "", own: dev(5) }
+        assert update_error(source) == .Some(.NotConfigured)
+    }
+}
+
+test "a copy outside the install layout is not updated" {
+    assert Layout.find("/tmp/ghost-cast-dev", dev(5)) is .None
+    assert Layout.find(TEST_PROGRAM, dev(6)) is .None
+    assert Layout.find(TEST_PROGRAM, dev(5)) is .Some(_)
+}
+
+test "a bad signature is refused before the manifest is parsed" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        let name = Manifest.file_name(.Dev)
+        std.sys.write_text("/feed/$name", "not json")?
+        std.sys.write_text("/feed/$name.minisig", "STRANGER")?
+        assert update_error(test_source()) == .Some(.BadSignature)
+    }
+}
+
+test "the second key is accepted" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        publish(6, "KEY2", GOOD_SHA, "ghost-cast-dev 0.0.0-dev.6 linux-x86_64\n")?
+        assert update(test_source(), TEST_PROGRAM, .Stage)? == .Staged { version: dev(6) }
+    }
+}
+
+test "a wrong sha256 is refused" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        publish(6, "KEY1", OTHER_SHA, "ghost-cast-dev 0.0.0-dev.6 linux-x86_64\n")?
+        assert update_error(test_source()) == .Some(.WrongHash)
+    }
+}
+
+test "a program with the wrong identity is refused" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        publish(6, "KEY1", GOOD_SHA, "ghost-cast-dev 0.0.0-dev.7 linux-x86_64\n")?
+        assert update_error(test_source()) == .Some(.WrongIdentity { got: "ghost-cast-dev 0.0.0-dev.7 linux-x86_64" })
+    }
+}
+
+test "a refusal leaves pending and current unchanged" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        set_state("pending", "0.0.0-dev.6\n")?
+        publish(7, "KEY1", OTHER_SHA, "ghost-cast-dev 0.0.0-dev.7 linux-x86_64\n")?
+        assert update_error(test_source()) == .Some(.WrongHash)
+        assert state_text("pending") == "0.0.0-dev.6\n"
+        assert state_text("current") == "0.0.0-dev.5\n"
+        assert state_text("previous") == "absent"
+    }
+}
+
+test "a good update writes pending only" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        publish_good(6)?
+        assert update(test_source(), TEST_PROGRAM, .Stage)? == .Staged { version: dev(6) }
+        assert state_text("pending") == "0.0.0-dev.6\n"
+        assert state_text("current") == "0.0.0-dev.5\n"
+        assert state_text("previous") == "absent"
+        assert state_text("versions/0.0.0-dev.6/ghost-cast-dev") == "ghost-cast-dev 0.0.0-dev.6 linux-x86_64\n"
+        assert !std.sys.Fs.exists("$TEST_ROOT/staging")?
+    }
+}
+
+test "a current version without its program is staged again" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        std.sys.Fs.make_dir_all("$TEST_ROOT/versions/0.0.0-dev.6")?
+        set_state("current", "0.0.0-dev.6\n")?
+        publish_good(6)?
+        assert update(test_source(), TEST_PROGRAM, .Stage)? == .Staged { version: dev(6) }
+        assert state_text("versions/0.0.0-dev.6/ghost-cast-dev") == "ghost-cast-dev 0.0.0-dev.6 linux-x86_64\n"
+        assert state_text("pending") == "0.0.0-dev.6\n"
+    }
+}
+
+test "a working current version is left alone" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        std.sys.Fs.make_dir_all("$TEST_ROOT/versions/0.0.0-dev.6")?
+        set_state("versions/0.0.0-dev.6/ghost-cast-dev", "installed")?
+        set_state("current", "0.0.0-dev.6\n")?
+        publish_good(6)?
+        assert update(test_source(), TEST_PROGRAM, .Stage)? == .Staged { version: dev(6) }
+        assert state_text("versions/0.0.0-dev.6/ghost-cast-dev") == "installed"
+    }
+}
+
+test "check reports a new version without staging it" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        publish_good(6)?
+        assert update(test_source(), TEST_PROGRAM, .Check)? == .Available { version: dev(6) }
+        assert state_text("pending") == "absent"
+    }
+}
+
+test "a staged version is not staged again" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        publish_good(6)?
+        let _ = update(test_source(), TEST_PROGRAM, .Stage)?
+        assert update(test_source(), TEST_PROGRAM, .Stage)? == .AlreadyStaged { version: dev(6) }
+    }
+}
+
+test "a rejected version is skipped" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        set_state("rejected", "0.0.0-dev.6\n")?
+        publish_good(6)?
+        assert update(test_source(), TEST_PROGRAM, .Stage)? == .Skipped { version: dev(6) }
+        assert state_text("pending") == "absent"
+    }
+}
+
+test "an offer older than pending is a downgrade" {
+    provide { std.sys.MemFs, FakeTools, std.sys.Stdio.Null } {
+        install_fixture()?
+        set_state("pending", "0.0.0-dev.8\n")?
+        publish_good(7)?
+        assert update_error(test_source()) is .Some(.Refused { refusal: .Downgrade { .. } })
+        assert state_text("pending") == "0.0.0-dev.8\n"
+    }
+}
+
+test "rollback rejects current and makes previous pending" {
+    provide { std.sys.MemFs } {
+        install_fixture()?
+        std.sys.Fs.make_dir_all("$TEST_ROOT/versions/0.0.0-dev.4")?
+        set_state("versions/0.0.0-dev.4/ghost-cast-dev", "old")?
+        set_state("previous", "0.0.0-dev.4\n")?
+        assert rollback(dev(5), TEST_PROGRAM)? == dev(4)
+        assert state_text("pending") == "0.0.0-dev.4\n"
+        assert state_text("rejected") == "0.0.0-dev.5\n"
+        assert state_text("current") == "0.0.0-dev.5\n"
+    }
+}
+
+test "rollback needs an earlier version" {
+    provide { std.sys.MemFs } {
+        install_fixture()?
+        let error: Option<UpdateError> = try {
+            let _ = rollback(dev(5), TEST_PROGRAM)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert error == .Some(UpdateError.NothingToRollBack)
+        assert state_text("rejected") == "absent"
+    }
+}
+
+test "start confirms only its own trial" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        install_fixture()?
+        let layout = Layout { root: TEST_ROOT.clone() }
+        set_state("trial", "0.0.0-dev.6 1\n")?
+        confirm(layout, dev(5))?
+        assert state_text("trial") == "0.0.0-dev.6 1\n"
+        set_state("trial", "0.0.0-dev.5 1\n")?
+        confirm(layout, dev(5))?
+        assert state_text("trial") == "absent"
+    }
+}
+
+test "policy defaults by channel and unknown text means notify" {
+    provide { std.sys.MemFs } {
+        assert read_policy("/config", .Dev) == .Auto
+        assert read_policy("/config", .Stable) == .Notify
+        write_policy("/config", .Off)?
+        assert read_policy("/config", .Dev) == .Off
+        std.sys.write_text("/config/updates", "sometimes\n")?
+        assert read_policy("/config", .Dev) == .Notify
+    }
+}

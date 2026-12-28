@@ -1,0 +1,84 @@
+namespace ghost_cast
+
+@derive(Eq, Show)
+pub enum ToolError {
+    Missing { tool: str },
+    Failed { what: str },
+}
+
+/// The platform seam: everything the updater asks of outside programs.
+pub service Tools {
+    fn download(url: str, to: str, max_bytes: u64) fails { ToolError };
+    fn is_signed_by(file: str, signature: str, key: str) -> bool fails { ToolError };
+    fn sha256(path: str) -> str fails { ToolError };
+    fn unpack(archive: str, into: str) fails { ToolError };
+    fn identity(program: str) -> str fails { ToolError };
+    fn flush(path: str) fails { ToolError };
+}
+
+priv fn run_tool(tool: str, args: [str], seconds: u64) -> std.sys.Output needs { std.sys.Process } fails { ToolError } {
+    let cmd = std.sys.command(tool)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail ToolError.Missing { tool: tool.clone() }
+            }
+            fail ToolError.Failed { what: "could not run $tool: $kind" }
+        }
+    }
+}
+
+priv fn run_checked(tool: str, args: [str], seconds: u64) -> str needs { std.sys.Process } fails { ToolError } {
+    let out = run_tool(tool, args, seconds)?
+    if out.status is .Code(0) {
+        out.stdout.clone()
+    } else {
+        fail ToolError.Failed { what: "$tool failed: ${out.stderr.trim()}" }
+    }
+}
+
+pub layer Tools.Linux: Tools needs { std.sys.Process } {
+    fn download(url: str, to: str, max_bytes: u64) fails { ToolError } {
+        // Only a test fixture build carries a file:// feed.
+        let proto = if url.starts_with("file://") { "=file" } else { "=https" }
+        // --disable must come first so ~/.curlrc cannot change the transfer.
+        let _ = run_checked("curl", ["--disable", "--fail", "--silent", "--show-error", "--location", "--proto", proto.clone(), "--proto-redir", proto.clone(), "--tlsv1.2", "--connect-timeout", "10", "--max-time", "900", "--speed-limit", "1024", "--speed-time", "30", "--max-filesize", "$max_bytes", "--output", to.clone(), "--", url.clone()], 960)?
+    }
+
+    fn is_signed_by(file: str, signature: str, key: str) -> bool fails { ToolError } {
+        let out = run_tool("minisign", ["-V", "-q", "-H", "-P", key.clone(), "-m", file.clone(), "-x", signature.clone()], 60)?
+        out.status is .Code(0)
+    }
+
+    fn sha256(path: str) -> str fails { ToolError } {
+        // Without --zero, a path with a backslash puts one in front of the checksum.
+        let out = run_checked("sha256sum", ["--zero", "--", path.clone()], 300)?
+        if out.len() < 64 {
+            fail ToolError.Failed { what: "sha256sum printed no checksum" }
+        }
+        out[0..64].clone()
+    }
+
+    fn unpack(archive: str, into: str) fails { ToolError } {
+        let _ = run_checked("tar", ["--extract", "--gzip", "--file", archive.clone(), "--directory", into.clone(), "--strip-components=1", "--no-same-owner", "--no-same-permissions"], 300)?
+    }
+
+    fn identity(program: str) -> str fails { ToolError } {
+        let out = run_checked(program, ["--version"], 10)?
+        if out.ends_with("\n") {
+            out[0..out.len() - 1].clone()
+        } else {
+            out
+        }
+    }
+
+    fn flush(path: str) fails { ToolError } {
+        let _ = run_checked("sync", ["-f", "--", path.clone()], 120)?
+    }
+}

@@ -1,0 +1,11 @@
+namespace ghost_cast
+
+// scripts/package.sh rewrites this file in a staged copy. The checkout keeps these values.
+
+pub const BUILD_VERSION: str = "0.0.0-local"
+
+/// Empty turns updates off.
+pub const BUILD_FEED: str = ""
+
+/// Space-separated minisign public keys.
+pub const BUILD_KEYS: str = ""

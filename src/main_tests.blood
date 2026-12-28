@@ -1,0 +1,21 @@
+namespace ghost_cast
+
+priv fn build(number: u64) -> Version {
+    Version { channel: .Dev, major: 0, minor: 0, patch: 0, build: number }
+}
+
+test "only the version that wrote a result shows it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert last_result("/state", build(5))? == .None
+        record_result("/state", build(5), "Up to date")
+        assert last_result("/state", build(5))? == .Some("Up to date")
+        assert last_result("/state", build(6))? == .None
+    }
+}
+
+test "a result is kept on one line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        record_result("/state", build(5), "curl failed: one\ntwo")
+        assert last_result("/state", build(5))? == .Some("curl failed: one two")
+    }
+}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=@NAME@
+Comment=Pre-alpha: no capture, recording or streaming yet
+Exec=@EXEC@
+Icon=@APP@
+Terminal=true
+Categories=AudioVideo;Recorder;
