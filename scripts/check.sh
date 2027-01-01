@@ -63,6 +63,10 @@ else
     printf 'skipped: python3 is not installed\n'
 fi
 
+step 'release channels'
+scripts/channels.sh check
+bash tests/channels.sh
+
 step 'blood check'
 blood check
 step 'blood lint'

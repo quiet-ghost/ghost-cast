@@ -150,7 +150,7 @@ publish_dev() {
     run gh release upload dev "$signature" --clobber
     run gh release upload dev "$manifest" --clobber
     run gh release edit dev --draft=false --prerelease --latest=false \
-        --notes "Rolling development build $version."
+        --notes "Rolling development build $version${commit:+ from $commit}."
 
     if [[ $dry_run == 1 ]]; then
         printf '# then delete all but the %s newest archives\n' "$keep"
