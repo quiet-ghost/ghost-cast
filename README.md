@@ -6,7 +6,7 @@
 
 **An open source streaming and recording studio, written in [Blood](https://github.com/anomalyco/blood).**
 
-[Run locally](#run-locally) · [Release guide](release/README.md) · [MIT License](LICENSE)
+[Run locally](#run-locally) · [Release guide](release/README.md) · [Contributing](CONTRIBUTING.md) · [MIT License](LICENSE)
 
 </div>
 
