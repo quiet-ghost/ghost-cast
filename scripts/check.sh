@@ -47,6 +47,13 @@ else
     printf 'skipped: actionlint is not installed\n'
 fi
 
+step 'blood toolchain pin'
+scripts/toolchain.sh check
+pin="$(scripts/toolchain.sh version)"
+[[ "$(blood --version)" == "blood $pin "* ]] ||
+    die "blood --version is not $pin: the checks would run on another compiler than the pinned one"
+bash tests/toolchain.sh
+
 step 'pr check tests'
 if command -v python3 >/dev/null; then
     python3 -I -B tests/check-pr.py

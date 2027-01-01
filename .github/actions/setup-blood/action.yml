@@ -6,16 +6,18 @@ runs:
   steps:
     - name: Install Blood
       shell: bash
-      env:
-        BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
-        BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
       run: |
         set -euo pipefail
+        scripts/toolchain.sh check
+        version="$(scripts/toolchain.sh version)"
+        name="blood-$version-linux-x86_64.tar.gz"
+        url="https://github.com/anomalyco/blood/releases/download/v$version/$name"
         download="$(mktemp -d "$RUNNER_TEMP/blood-download.XXXXXX")"
-        archive="$download/blood.tar.gz"
+        archive="$download/$name"
         curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-          --output "$archive" -- "$BLOOD_URL"
-        printf '%s  %s\n' "$BLOOD_SHA256" "$archive" | sha256sum --check --strict
+          --output "$archive" -- "$url"
+        (cd -- "$download" &&
+          sha256sum --check --strict "$GITHUB_WORKSPACE/.github/actions/setup-blood/blood.sha256")
         # blood finds std-store beside itself, so the two stay together.
         mkdir "$RUNNER_TEMP/blood"
         tar -xzf "$archive" -C "$RUNNER_TEMP/blood" --no-same-owner

@@ -22,6 +22,23 @@ The full check also needs `jq`, `minisign`, `curl`, `flock`, and Python 3.
 scripts/check.sh
 ```
 
+## Update Blood
+
+```sh
+scripts/toolchain.sh bump X.Y.Z
+```
+
+This checks the official release checksum, then updates `package.blood` and CI's
+checksum together. It never picks a version for you. Then:
+
+1. Run `blood toolchain install X.Y.Z`. Read `UPGRADE.md` from every
+   [release](https://github.com/anomalyco/blood/releases) after OLD, up to X.Y.Z.
+2. Preview code changes with `blood rewrite --to X.Y.Z --from OLD`. To write them,
+   commit the bump and add `--apply`, or add `--apply --allow-dirty`.
+3. Run `scripts/check.sh`.
+
+Keep a bump in its own pull request.
+
 ## Pull requests
 
 Keep each pull request to one logical change and target `master`.
