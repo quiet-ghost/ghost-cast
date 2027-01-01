@@ -46,8 +46,9 @@ updates. Don't describe capture, recording, or streaming as shipped until they w
 
 ## Blood and architecture
 
-- Use the toolchain pinned in `package.blood`. When changing it, update CI and
-  the README together. Use `blood guide` for the installed version's syntax.
+- Use the toolchain pinned in `package.blood`. To change it, run
+  `scripts/toolchain.sh bump X.Y.Z`, only to a version the owner named. Never edit
+  the pins by hand. Use `blood guide` for the installed version's syntax.
 - Follow `namespace ghost_cast` in `src/`. Default to `priv`. Declare dependencies
   with `needs` and recoverable errors with `fails`. Add sibling `*_tests.blood`
   files for behavior changes, including failure cases.
@@ -71,10 +72,10 @@ blood run           # smoke-test the local CLI
 scripts/check.sh    # full checks before handing off code
 ```
 
-The full check runs Blood check, lint, tests, the PR check tests, and
-`tests/update.sh`, which builds and exercises both Linux packages. Report skipped
-tools separately from passes. For docs-only changes, verify the referenced files,
-links, and commands instead.
+The full check runs the toolchain pin check, Blood check, lint, tests, the PR
+check tests, and `tests/update.sh`, which builds and exercises both Linux
+packages. Report skipped tools separately from passes. For docs-only changes,
+verify the referenced files, links, and commands instead.
 
 ## Packaging and privacy
 

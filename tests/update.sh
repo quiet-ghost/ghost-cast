@@ -12,6 +12,11 @@ blood_dir=''
 if blood_path=$(command -v blood); then
     blood_dir=$(dirname -- "$(readlink -f -- "$blood_path")")
 fi
+# The clean HOME below can hide other toolchains, so prefer the pinned sibling.
+pin=$("$repo/scripts/toolchain.sh" version)
+if [[ -n $blood_dir && -x ${blood_dir%/*}/v$pin/blood ]]; then
+    blood_dir=${blood_dir%/*}/v$pin
+fi
 for name in $(compgen -e); do
     case $name in
         PATH | TERM) ;;

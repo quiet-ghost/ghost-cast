@@ -15,7 +15,7 @@
 
 ## Run locally
 
-On Linux x86-64-v3, install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16 or newer. From the project root:
+On Linux x86-64-v3, install the [Blood](https://github.com/anomalyco/blood/releases) version pinned in [`package.blood`](package.blood) and Clang 16 or newer. From the project root:
 
 ```sh
 blood run
