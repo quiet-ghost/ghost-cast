@@ -1,0 +1,39 @@
+namespace ghost_bench
+
+/// What an outside program printed, and whether it exited with zero.
+@derive(Eq, Show)
+pub struct Ran {
+    ok: bool,
+    stdout: str,
+    stderr: str,
+}
+
+/// The seam for `nvidia-smi`, `getconf`, `ffmpeg` and `ffprobe`.
+pub service Commands {
+    /// Fails only when the program can't start or runs too long; check `ok` for the rest.
+    fn run(tool: str, args: [str], seconds: u64) -> Ran fails { BenchError };
+}
+
+pub layer Commands.Live: Commands needs { std.sys.Process } {
+    fn run(tool: str, args: [str], seconds: u64) -> Ran fails { BenchError } {
+        let cmd = std.sys.command(tool)
+        for a in args {
+            std.sys.arg(mut cmd, a)
+        }
+        std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound {
+                    fail BenchError.Tool { why: "$tool is not installed" }
+                }
+                fail BenchError.Tool { why: "could not run $tool: $kind" }
+            }
+        }
+        if out.timed_out {
+            fail BenchError.Tool { why: "$tool took longer than $seconds seconds" }
+        }
+        Ran { ok: out.status is .Code(0), stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+    }
+}

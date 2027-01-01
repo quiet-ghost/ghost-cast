@@ -1,0 +1,654 @@
+namespace ghost_bench
+
+priv struct TableRun {
+    label: str,
+    run: Run,
+    samples: Vec<Sample>,
+    frames: Option<Frames>,
+    sync: Option<Sync>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct StatSummary {
+    mean: f64,
+    /// The peak for memory, otherwise p95.
+    high: f64,
+    count: u64,
+}
+
+// Metrics are numbered in the order of `table_metric_names`.
+priv fn table_metric_names() -> Vec<str> {
+    ["CPU, % of one core", "Memory, MB", "Whole machine CPU, %", "Whole GPU, %", "Whole GPU encoder, %", "Whole GPU memory, MB", "Process GPU, %", "Process encoder, %", "Process GPU memory, MB"]
+}
+
+priv fn stat_is_peak(metric: u64) -> bool {
+    metric == 1 || metric == 5 || metric == 8
+}
+
+priv fn stat_value(s: Sample, metric: u64) -> Option<f64> {
+    match metric {
+        0 => .Some(s.cpu_pct),
+        1 => .Some(s.rss_mb),
+        2 => .Some(s.system_cpu_pct),
+        3 => s.gpu_pct,
+        4 => s.gpu_encoder_pct,
+        5 => s.gpu_memory_mb,
+        6 => s.process_gpu_pct,
+        7 => s.process_encoder_pct,
+        _ => s.process_gpu_memory_mb,
+    }
+}
+
+priv fn stat_sorted(xs: Vec<f64>) -> Vec<f64> {
+    let sorted = xs.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    sorted
+}
+
+/// Nearest rank.
+priv fn stat_p95(xs: Vec<f64>) -> Option<f64> {
+    if xs.is_empty() {
+        return .None
+    }
+    let sorted = stat_sorted(xs)
+    .Some(sorted[(sorted.len() * 95 + 99) / 100 - 1])
+}
+
+priv fn stat_summary(samples: Vec<Sample>, metric: u64) -> Option<StatSummary> {
+    let values: Vec<f64> = []
+    let sum = 0.0f64
+    let total = 0.0f64
+    let before: u64 = 0
+    for s in samples {
+        let interval = if s.t_ms > before { s.t_ms - before } else { 0 }
+        before = s.t_ms
+        if stat_value(s, metric) is .Some(v) {
+            // CPU shares cover the time since the previous row; the rest are readings.
+            let weight = if metric == 0 || metric == 2 { interval.to_f64() } else { 1.0 }
+            values.push(v)
+            sum += v * weight
+            total += weight
+        }
+    }
+    if total == 0.0 {
+        return .None
+    }
+    let sorted = stat_sorted(values)
+    let high = if stat_is_peak(metric) { sorted[sorted.len() - 1] } else { stat_p95(values) ?? 0.0 }
+    .Some(StatSummary { mean: sum / total, high, count: values.len() })
+}
+
+priv fn table_number(x: f64, decimals: u64, signed: bool) -> str {
+    let text = std.text.fmt_f64_fixed(x, decimals)
+    if !signed {
+        text
+    } else if text == "-0.0" {
+        "+0.0"
+    } else if text.starts_with("-") {
+        text
+    } else {
+        "+$text"
+    }
+}
+
+/// The median of one value per run, with the lowest and highest.
+priv fn stat_spread(values: Vec<f64>, runs: u64, decimals: u64, signed: bool) -> str {
+    let .Some(mid) = median(values) else { return "not measured" }
+    let sorted = stat_sorted(values)
+    let low = table_number(sorted[0], decimals, signed)
+    let high = table_number(sorted[sorted.len() - 1], decimals, signed)
+    let text = "${table_number(mid, decimals, signed)} ($low to $high)"
+    if values.len() < runs {
+        text.push(" from ${values.len()} of $runs runs")
+    }
+    text
+}
+
+priv fn table_metric(samples: Vec<Sample>, metric: u64) -> str {
+    let .Some(s) = stat_summary(samples, metric) else { return "not measured" }
+    let text = "${fixed1(s.mean)} / ${fixed1(s.high)}"
+    if s.count < samples.len() {
+        text.push(" (${s.count} of ${samples.len()} samples)")
+    }
+    text
+}
+
+priv fn table_percent(part: Option<u64>, total: Option<u64>) -> Option<f64> {
+    let .Some(n) = part else { return .None }
+    let .Some(all) = total else { return .None }
+    if all == 0 {
+        return .None
+    }
+    .Some(n.to_f64() * 100.0 / all.to_f64())
+}
+
+priv fn table_frames(part: Option<u64>, total: Option<u64>) -> str {
+    let .Some(n) = part else { return "not measured" }
+    let .Some(all) = total else { return "$n" }
+    match table_percent(part, total) {
+        .Some(pct) => "$n of $all (${std.text.fmt_f64_fixed(pct, 3)}%)",
+        .None => "$n of $all",
+    }
+}
+
+priv fn table_absent(run: Run) -> str {
+    if run.phase == "idle" { "not applicable" } else { "not measured" }
+}
+
+priv fn table_gpu(run: Run) -> str {
+    match run.gpu {
+        .Some(g) => "${g.name}, driver ${g.driver}",
+        .None => "not measured",
+    }
+}
+
+priv fn table_column(item: TableRun) -> Vec<str> {
+    let cells: Vec<str> = [
+        "${item.run.app} ${item.run.app_version}",
+        item.run.phase.clone(),
+        "${item.run.cpus}",
+        table_gpu(item.run),
+        item.run.ended.clone(),
+        fixed1(item.run.elapsed_ms.to_f64() / 60_000.0),
+        "${item.samples.len()}",
+    ]
+    for metric in 0..9 {
+        cells.push(table_metric(item.samples, metric))
+    }
+    if item.frames is .Some(f) {
+        cells.push(table_frames(f.render_late, f.rendered))
+        cells.push(table_frames(f.encode_missed, f.encoded))
+    } else {
+        cells.push(table_absent(item.run))
+        cells.push(table_absent(item.run))
+    }
+    if item.sync is .Some(s) {
+        cells.push(table_number(s.start_ms, 1, true))
+        cells.push(table_number(s.end_ms, 1, true))
+        let drift = table_number(s.drift_ms, 1, true)
+        if s.frame_ms is .Some(frame) {
+            drift.push(" ± 1 frame (${fixed1(frame)})")
+        }
+        cells.push(move drift)
+    } else {
+        for _ in 0..3 {
+            cells.push(table_absent(item.run))
+        }
+    }
+    cells
+}
+
+priv fn table_escape(text: str) -> str {
+    text.replace("|", "\\|").replace("\n", " ")
+}
+
+priv fn table_row(name: str, cells: Vec<str>) -> str {
+    let line = "| ${table_escape(name)} |"
+    for c in cells {
+        line.push(" ${table_escape(c)} |")
+    }
+    line
+}
+
+priv fn table_grid(mut out: Vec<str>, heads: Vec<str>, names: Vec<str>, columns: Vec<Vec<str>>) {
+    out.push(table_row("Metric", heads))
+    let rule = "|---|"
+    for _ in 0..heads.len() {
+        rule.push("---|")
+    }
+    out.push(move rule)
+    for r in 0..names.len() {
+        let cells: Vec<str> = []
+        for column in columns {
+            cells.push(column[r].clone())
+        }
+        out.push(table_row(names[r], cells))
+    }
+}
+
+/// The GPU's index doesn't count: it can change without the hardware changing.
+priv fn table_same_hardware(a: Run, b: Run) -> bool {
+    if a.cpus != b.cpus {
+        return false
+    }
+    match a.gpu {
+        .Some(x) => match b.gpu {
+            .Some(y) => x.name == y.name && x.driver == y.driver && x.memory_mb == y.memory_mb,
+            .None => false,
+        },
+        .None => b.gpu.is_none(),
+    }
+}
+
+/// Same app, workload and machine; the phase may differ.
+priv fn table_comparable(a: Run, b: Run) -> bool {
+    a.app == b.app && a.app_version == b.app_version && a.workload == b.workload && table_same_hardware(a, b)
+}
+
+priv fn table_same(a: Run, b: Run) -> bool {
+    a.phase == b.phase && table_comparable(a, b)
+}
+
+/// Where run `i`'s machine or workload is in `firsts`, counted from 1, or 0.
+priv fn table_place(loaded: Vec<TableRun>, firsts: Vec<u64>, i: u64, hardware: bool) -> u64 {
+    for n in 0..firsts.len() {
+        let j = firsts[n]
+        let same = if hardware { table_same_hardware(loaded[i].run, loaded[j].run) } else { loaded[i].run.workload == loaded[j].run.workload }
+        if same {
+            return n + 1
+        }
+    }
+    0
+}
+
+/// The first run of each distinct machine or workload.
+priv fn table_firsts(loaded: Vec<TableRun>, hardware: bool) -> Vec<u64> {
+    let firsts: Vec<u64> = []
+    for i in 0..loaded.len() {
+        if table_place(loaded, firsts, i, hardware) == 0 {
+            firsts.push(i)
+        }
+    }
+    firsts
+}
+
+/// Complete runs that can be compared, as indexes, in first-seen order.
+priv fn table_groups(loaded: Vec<TableRun>) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let taken: Vec<u64> = []
+    for i in 0..loaded.len() {
+        if loaded[i].run.ended != "complete" || taken.contains(i) {
+            continue
+        }
+        let members: Vec<u64> = []
+        for j in i..loaded.len() {
+            if loaded[j].run.ended == "complete" && table_same(loaded[i].run, loaded[j].run) {
+                members.push(j)
+                taken.push(j)
+            }
+        }
+        groups.push(move members)
+    }
+    groups
+}
+
+/// One name per group, numbered by workload or machine where the rest would repeat.
+priv fn table_group_names(loaded: Vec<TableRun>, groups: Vec<Vec<u64>>) -> Vec<str> {
+    let workloads = table_firsts(loaded, false)
+    let machines = table_firsts(loaded, true)
+    let twins = false
+    for a in groups {
+        for b in groups {
+            let i = a[0]
+            let j = b[0]
+            if loaded[i].run.app == loaded[j].run.app && loaded[i].run.app_version == loaded[j].run.app_version && loaded[i].run.phase == loaded[j].run.phase && loaded[i].run.workload == loaded[j].run.workload && !table_same_hardware(loaded[i].run, loaded[j].run) {
+                twins = true
+            }
+        }
+    }
+    let names: Vec<str> = []
+    for members in groups {
+        let first = members[0]
+        let name = "${loaded[first].run.app} ${loaded[first].run.app_version} ${loaded[first].run.phase}"
+        if workloads.len() > 1 {
+            name.push(", workload ${table_place(loaded, workloads, first, false)}")
+        }
+        if twins {
+            name.push(", machine ${table_place(loaded, machines, first, true)}")
+        }
+        names.push(move name)
+    }
+    names
+}
+
+priv fn table_group_column(loaded: Vec<TableRun>, members: Vec<u64>) -> Vec<str> {
+    let runs = members.len()
+    let cells: Vec<str> = []
+    for metric in 0..9 {
+        let values: Vec<f64> = []
+        let covered: u64 = 0
+        let samples: u64 = 0
+        for i in members {
+            if stat_summary(loaded[i].samples, metric) is .Some(s) {
+                values.push(s.mean)
+                covered += s.count
+                samples += loaded[i].samples.len()
+            }
+        }
+        let text = stat_spread(values, runs, 1, false)
+        if covered < samples {
+            text.push(" (values in ${covered * 100 / samples}% of samples)")
+        }
+        cells.push(move text)
+    }
+    let late: Vec<f64> = []
+    let missed: Vec<f64> = []
+    let drift: Vec<f64> = []
+    for i in members {
+        if loaded[i].frames is .Some(f) {
+            if table_percent(f.render_late, f.rendered) is .Some(pct) {
+                late.push(pct)
+            }
+            if table_percent(f.encode_missed, f.encoded) is .Some(pct) {
+                missed.push(pct)
+            }
+        }
+        if loaded[i].sync is .Some(s) {
+            drift.push(s.drift_ms)
+        }
+    }
+    for part in [(late, 3u64, false), (missed, 3, false), (drift, 1, true)] {
+        if part.0.is_empty() {
+            cells.push(table_absent(loaded[members[0]].run))
+        } else {
+            cells.push(stat_spread(part.0, runs, part.1, part.2))
+        }
+    }
+    cells
+}
+
+/// A total far from what the sampled time gives means the counts cover another span.
+priv fn table_check_total(mut out: Vec<str>, label: str, name: str, total: Option<u64>, expected: f64, most: f64) {
+    let .Some(n) = total else { return }
+    let found = n.to_f64()
+    if found < 0.99 * expected || found > most {
+        out.push("$label: $name total is $n, but the sampled time needs about ${std.text.fmt_f64_fixed(expected, 0)}. Were the counts reset before and read after sampling?")
+    }
+}
+
+priv fn table_warnings(loaded: Vec<TableRun>, groups: Vec<Vec<u64>>, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let workloads: Vec<str> = []
+    let machines: Vec<str> = []
+    let intervals: Vec<str> = []
+    for item in loaded {
+        if item.run.workload != loaded[0].run.workload {
+            workloads.push(item.label.clone())
+        }
+        if !table_same_hardware(item.run, loaded[0].run) {
+            machines.push(item.label.clone())
+        }
+        if item.run.interval_ms != loaded[0].run.interval_ms {
+            intervals.push(item.label.clone())
+        }
+    }
+    if !workloads.is_empty() {
+        out.push("Workloads differ between runs: ${std.text.join(workloads, ", ")}.")
+    }
+    if !machines.is_empty() {
+        out.push("Hardware or GPU driver differs between runs: ${std.text.join(machines, ", ")}.")
+    }
+    if !intervals.is_empty() {
+        out.push("Sampling intervals differ between runs: ${std.text.join(intervals, ", ")}.")
+    }
+    let metrics = table_metric_names()
+    for item in loaded {
+        let label = item.label.clone()
+        let recording = item.run.phase == "recording"
+        if item.run.ended == "unfinished" {
+            out.push("$label: ended \"unfinished\", left out of Groups. Skipped samples are unknown.")
+        } else if item.run.ended != "complete" {
+            out.push("$label: ended \"${item.run.ended}\", left out of Groups.")
+        }
+        if recording && item.run.elapsed_ms < 1_795_000 {
+            out.push("$label: recording sampled under 30 minutes.")
+        }
+        if item.run.phase == "idle" && item.run.elapsed_ms < 595_000 {
+            out.push("$label: idle sampled under 10 minutes.")
+        }
+        if item.run.skipped_samples > 0 {
+            out.push("$label: skipped samples: ${item.run.skipped_samples}.")
+        }
+        for metric in 0..9 {
+            if stat_summary(item.samples, metric) is .Some(s) {
+                if s.count < item.samples.len() {
+                    out.push("$label: ${metrics[metric]} has values in only ${s.count} of ${item.samples.len()} samples.")
+                }
+            }
+        }
+        if recording {
+            let late = false
+            let missed = false
+            if item.frames is .Some(f) {
+                late = f.render_late.is_some()
+                missed = f.encode_missed.is_some()
+            }
+            if !late && !missed {
+                out.push("$label: no frame counts.")
+            } else if !late {
+                out.push("$label: no late-frame count.")
+            } else if !missed {
+                out.push("$label: no missed-encode count.")
+            }
+        }
+        if recording && item.run.ended == "complete" {
+            if item.frames is .Some(f) {
+                let fps = item.run.workload.fps.to_f64()
+                let seconds = item.run.elapsed_ms.to_f64() / 1000.0
+                // Room for reading the counts by hand after sampling ends.
+                let most = (seconds + item.run.settle_seconds.to_f64() + 120.0) * fps
+                table_check_total(mut out, label, "rendered", f.rendered, seconds * fps, most)
+                table_check_total(mut out, label, "encoded", f.encoded, seconds * fps, most)
+            }
+        }
+        if recording && item.sync.is_none() {
+            out.push("$label: no sync measurement.")
+        }
+        if item.sync is .Some(s) {
+            if s.recording is .Some(file) {
+                let w = item.run.workload.width
+                let h = item.run.workload.height
+                let fps = item.run.workload.fps
+                if file.width != w || file.height != h {
+                    out.push("$label: recording is ${file.width}x${file.height}, the workload says ${w}x${h}.")
+                }
+                let off = file.fps - fps.to_f64()
+                if off > 0.1 || off < -0.1 {
+                    out.push("$label: recording is ${std.text.fmt_f64_fixed(file.fps, 2)} FPS, the workload says ${fps}.")
+                }
+                if file.duration_s * 1000.0 < item.run.elapsed_ms.to_f64() {
+                    out.push("$label: recording is shorter than the sampled time.")
+                }
+            }
+        }
+        for why in item.run.missing {
+            out.push("$label: $why")
+        }
+    }
+    for g in 0..groups.len() {
+        let first = groups[g][0]
+        let phase = loaded[first].run.phase.clone()
+        let name = names[g].clone()
+        if groups[g].len() < 3 {
+            out.push("$name: fewer than 3 complete runs.")
+        }
+        let other = if phase == "idle" { "recording" } else { "idle" }
+        let paired = false
+        for theirs in groups {
+            let second = theirs[0]
+            if loaded[second].run.phase == other && table_comparable(loaded[second].run, loaded[first].run) {
+                paired = true
+            }
+        }
+        if !paired {
+            out.push("$name: no complete $other run to compare with.")
+        }
+    }
+    out
+}
+
+/// A file of a run folder, or `.None` when it isn't there.
+priv fn table_read(dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path)?
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        _ => fail BenchError.Input { why: "$dir: $name is damaged" },
+    }
+}
+
+priv fn table_decode<T: std.Json>(text: str, dir: str, name: str) -> T fails { BenchError } {
+    try {
+        let value: T = std.json.decode(text)?
+        value
+    } catch {
+        _ => fail BenchError.Input { why: "$dir: $name is damaged" },
+    }
+}
+
+priv fn table_load(dir: str, label: str) -> TableRun needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    let .Some(run_text) = table_read(dir, "run.json")? else { fail BenchError.Input { why: "$dir has no run.json" } }
+    let run: Run = table_decode(run_text, dir, "run.json")?
+    if run.schema != 1 {
+        fail BenchError.Input { why: "$dir: run.json has an unknown schema" }
+    }
+    let .Some(csv) = table_read(dir, "samples.csv")? else { fail BenchError.Input { why: "$dir has no samples.csv" } }
+    let samples = try {
+        parse_samples(csv)?
+    } catch {
+        e => fail BenchError.Input { why: "$dir: ${BenchError.message(e)}" },
+    }
+    // The totals are only saved at the end, so the last row is all there is.
+    if run.ended == "unfinished" {
+        run.elapsed_ms = if samples.is_empty() { 0 } else { samples[samples.len() - 1].t_ms }
+    }
+    let frames: Option<Frames> = .None
+    if table_read(dir, "frames.json")? is .Some(text) {
+        frames = .Some(table_decode(text, dir, "frames.json")?)
+    }
+    let sync: Option<Sync> = .None
+    if table_read(dir, "sync.json")? is .Some(text) {
+        sync = .Some(table_decode(text, dir, "sync.json")?)
+    }
+    TableRun { label: label.clone(), run, samples, frames, sync }
+}
+
+priv fn table_last_part(dir: str) -> str {
+    let parts = std.text.split(std.path.normalize(dir), "/")
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() || last == "." || last == ".." { "run" } else { last }
+}
+
+/// Repeated folder names get a number, skipping any another folder already has.
+priv fn table_labels(names: Vec<str>) -> Vec<str> {
+    let labels: Vec<str> = []
+    for i in 0..names.len() {
+        let repeats = false
+        for j in 0..names.len() {
+            if i != j && names[i] == names[j] {
+                repeats = true
+            }
+        }
+        if !repeats {
+            labels.push(names[i].clone())
+            continue
+        }
+        let n: u64 = 1
+        let label = "${names[i]} #$n"
+        while names.contains(label) || labels.contains(label) {
+            n += 1
+            label = "${names[i]} #$n"
+        }
+        labels.push(move label)
+    }
+    labels
+}
+
+/// Markdown comparing the run folders.
+pub fn report(dirs: Vec<str>) -> str needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    if dirs.is_empty() {
+        fail BenchError.Input { why: "report needs at least one run folder" }
+    }
+    let seen: Vec<str> = []
+    let names: Vec<str> = []
+    for dir in dirs {
+        let path = std.path.normalize(dir)
+        if seen.contains(path) {
+            fail BenchError.Input { why: "$dir is listed twice" }
+        }
+        seen.push(move path)
+        names.push(table_last_part(dir))
+    }
+    let labels = table_labels(names)
+    let loaded: Vec<TableRun> = []
+    for i in 0..dirs.len() {
+        loaded.push(table_load(dirs[i], labels[i])?)
+    }
+
+    let out: Vec<str> = ["# Recording benchmark", ""]
+    let workloads = table_firsts(loaded, false)
+    for n in 0..workloads.len() {
+        let w = loaded[workloads[n]].run.workload.clone()
+        let numbered = workloads.len() > 1
+        let title = if numbered { "Workload ${n + 1}" } else { "Workload" }
+        let indent = if numbered { "  " } else { "" }
+        out.push("- $title: ${w.id}, ${w.width}x${w.height} at ${w.fps} FPS, ${w.video_encoder}, ${w.container}")
+        out.push("${indent}- Source: ${w.source}")
+        out.push("${indent}- Crop: ${w.crop}")
+        out.push("${indent}- Overlay: ${w.overlay}")
+        out.push("${indent}- Audio: ${w.audio}")
+        out.push("${indent}- Audio encoder: ${w.audio_encoder}")
+    }
+
+    out.push("")
+    out.push("## Runs")
+    out.push("")
+    let rows: Vec<str> = ["App", "Phase", "CPUs", "GPU", "Ended", "Minutes sampled", "Samples"]
+    let metrics = table_metric_names()
+    for metric in 0..metrics.len() {
+        let kind = if stat_is_peak(metric) { "max" } else { "p95" }
+        rows.push("${metrics[metric]} (mean / $kind)")
+    }
+    for name in ["Late frames", "Missed encodes", "Sync at start, ms", "Sync at end, ms", "Drift, ms"] {
+        rows.push(name.clone())
+    }
+    let heads: Vec<str> = []
+    let columns: Vec<Vec<str>> = []
+    for item in loaded {
+        heads.push(item.label.clone())
+        columns.push(table_column(item))
+    }
+    table_grid(mut out, heads, rows, columns)
+
+    out.push("")
+    out.push("## Groups")
+    out.push("")
+    let groups = table_groups(loaded)
+    let group_names = table_group_names(loaded, groups)
+    if groups.is_empty() {
+        out.push("No complete runs to group.")
+    } else {
+        let group_rows = table_metric_names()
+        for name in ["Late frames, %", "Missed encodes, %", "Drift, ms"] {
+            group_rows.push(name.clone())
+        }
+        let group_heads: Vec<str> = []
+        let group_columns: Vec<Vec<str>> = []
+        for g in 0..groups.len() {
+            let members = groups[g].clone()
+            let unit = if members.len() == 1 { "run" } else { "runs" }
+            group_heads.push("${group_names[g]} (${members.len()} $unit)")
+            group_columns.push(table_group_column(loaded, members))
+        }
+        table_grid(mut out, group_heads, group_rows, group_columns)
+    }
+
+    out.push("")
+    out.push("## Check before comparing")
+    out.push("")
+    let warnings = table_warnings(loaded, groups, group_names)
+    if warnings.is_empty() {
+        out.push("Nothing stands out.")
+    }
+    for w in warnings {
+        out.push("- $w")
+    }
+    out.push("")
+    out.push("Whole GPU numbers include every program on the machine. Compare them with the idle runs.")
+    out.push("")
+    std.text.join(out, "\n")
+}

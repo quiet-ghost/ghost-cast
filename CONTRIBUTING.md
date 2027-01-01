@@ -16,7 +16,7 @@ Ghost Cast is pre-alpha and small. Focused changes are easiest to review.
 
 Install the Blood toolchain as described in [Run locally](README.md#run-locally).
 The full check also needs `jq`, `minisign`, `curl`, `flock`, and Python 3.
-`shellcheck` and `actionlint` are optional locally.
+`shellcheck`, `actionlint` and `ffmpeg` are optional locally.
 
 ```sh
 scripts/check.sh
@@ -63,7 +63,8 @@ Fill in the template:
 - **Testing.** Every pull request needs it. List what you ran and what happened.
   Say what you did not test, and why.
 - **Evidence.** Add screenshots or a recording for UI changes. For performance
-  changes, give before and after numbers and the hardware.
+  changes, give before and after numbers and the hardware. For recording, use the
+  [benchmark tool](benchmarks/README.md).
 
 ## What `Check` does
 

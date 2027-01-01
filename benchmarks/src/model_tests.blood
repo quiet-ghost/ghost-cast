@@ -1,0 +1,39 @@
+namespace ghost_bench
+
+priv fn row() -> Sample {
+    Sample { t_ms: 2000, processes: 1, cpu_pct: 12.5, rss_mb: 300.0, system_cpu_pct: 4.0, gpu_pct: .Some(0.0), gpu_encoder_pct: .None, gpu_memory_mb: .Some(900.0), process_gpu_pct: .None, process_encoder_pct: .None, process_gpu_memory_mb: .None }
+}
+
+test "a sample survives the csv, and missing stays apart from zero" {
+    assert row().to_csv() == "2000,1,12.5,300.0,4.0,0.0,,900.0,,,"
+    assert parse_samples("$CSV_HEADER\n${row().to_csv()}\n")? == [row()]
+}
+
+test "a half-written last line is dropped and a damaged one is refused" {
+    assert parse_samples("$CSV_HEADER\n${row().to_csv()}\n4000,1,1")?.len() == 1
+    for bad in ["4000,1,1", "4000,1,nan,1.0,1.0,,,,,,", "4000,1,-1,1.0,1.0,,,,,,", "4000,1,,1.0,1.0,,,,,,"] {
+        assert (try parse_samples("$CSV_HEADER\n$bad\n")).is_err()
+    }
+    assert (try parse_samples("")).is_err()
+}
+
+test "the median ignores order and has no value for nothing" {
+    assert median([3.0, 1.0, 2.0]) == .Some(2.0)
+    assert median([4.0, 1.0, 2.0, 3.0]) == .Some(2.5)
+    assert median([]) == .None
+}
+
+test "missing evidence is null in json, and reads back" {
+    let f = Frames { source: "OBS Stats window", rendered: .Some(10), render_late: .Some(0), encoded: .None, encode_missed: .None }
+    let back: Frames = std.json.decode(std.json.encode(f))?
+    assert back == f
+}
+
+test "appending keeps what is already there" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        append_text("/r/a.csv", "one\n")?
+        append_text("/r/a.csv", "two\n")?
+        assert std.sys.Fs.read_text("/r/a.csv")? == "one\ntwo\n"
+    }
+}

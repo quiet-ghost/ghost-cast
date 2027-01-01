@@ -1,0 +1,59 @@
+namespace ghost_bench
+
+test "options take the next argument as their value, even a negative number" {
+    let options = parse_options(["run", "--start-ms", "-5"], ["--start-ms"])?
+    assert only_folder(options)? == "run"
+    assert number_option(options, "--start-ms")? == .Some(-5.0)
+    assert number_option(options, "--end-ms")? == .None
+}
+
+test "unknown, repeated and unfinished options are usage errors" {
+    for line in ["--nope 1", "--a 1 --a 2", "--a"] {
+        assert (try parse_options(std.text.split(line, " "), ["--a"])).is_err()
+    }
+}
+
+test "numbers that are not numbers are usage errors" {
+    for text in ["", "x", "-1", "1.5"] {
+        assert (try count_option(parse_options(["--n", text.clone()], ["--n"])?, "--n")).is_err()
+    }
+    for text in ["", "x", "nan", "inf"] {
+        assert (try number_option(parse_options(["--n", text.clone()], ["--n"])?, "--n")).is_err()
+    }
+}
+
+priv fn frames_from(line: str) -> Frames fails { BadUsage } {
+    read_frames(parse_options(std.text.split(line, " "), ["--source", "--rendered", "--render-late", "--encoded", "--encode-missed"])?)?
+}
+
+test "frame counts left out stay unknown" {
+    let frames = frames_from("--source Stats --encoded 100 --encode-missed 0")?
+    assert frames == Frames { source: "Stats", rendered: .None, render_late: .None, encoded: .Some(100), encode_missed: .Some(0) }
+}
+
+test "frame counts that can't be compared are refused" {
+    for line in [
+        "--source Stats",
+        "--rendered 10 --render-late 0",
+        "--source Stats --rendered 10",
+        "--source Stats --rendered 10 --render-late 11",
+        "--source Stats --encoded 10 --encode-missed 0 --render-late 1",
+    ] {
+        assert (try frames_from(line)).is_err()
+    }
+}
+
+test "a gpu is auto, off or a number" {
+    assert parse_gpu("auto")? == .Auto
+    assert parse_gpu("off")? == .Off
+    assert parse_gpu("1")? == .Index { index: 1 }
+    assert (try parse_gpu("first")).is_err()
+}
+
+test "a workload needs every field and a real size" {
+    provide { std.sys.MemFs } {
+        write_text("/w.json", "{\"id\": \"x\"}")?
+        let partial: Option<Workload> = try read_workload("/w.json")
+        assert partial == .None
+    }
+}

@@ -1,0 +1,311 @@
+namespace ghost_bench
+
+const USAGE: str = """
+Usage: ghost-bench COMMAND
+
+  prepare DIR --workload FILE [--seconds 2100]
+      make the overlay and the marker clip
+  sample --pid N --app NAME --app-version TEXT --phase idle|recording
+         --workload FILE --out DIR [--seconds 1800] [--settle 15]
+         [--interval-ms 2000] [--gpu auto|off|N]
+      measure one running program
+  frames RUN --source TEXT [--rendered N --render-late N]
+         [--encoded N --encode-missed N]
+      add the frame counts the program itself shows
+  sync RUN --recording FILE [--window 40]
+  sync RUN --start-ms X --end-ms Y
+      add audio/video sync, from the marker clip or measured by hand
+  report RUN...
+      print a Markdown comparison
+"""
+
+/// The command line can't be understood.
+@derive(Eq, Show)
+priv struct BadUsage {
+    why: str,
+}
+
+@derive(Eq, Show)
+priv struct Options {
+    /// Arguments that belong to no option.
+    plain: Vec<str>,
+    names: Vec<str>,
+    values: Vec<str>,
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        provide { Commands.Live } {
+            run(std.os.args())?
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("ghost-bench: $why\n\n$USAGE")
+            2
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ghost-bench: $kind: $path")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("ghost-bench: ${e.message()}")
+            1
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Commands, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadUsage, BenchError, std.sys.IoError } {
+    if args.is_empty() {
+        fail BadUsage { why: "no command" }
+    }
+    let rest = args.slice(1, args.len())
+    match args[0] {
+        "prepare" => run_prepare(parse_options(rest, ["--workload", "--seconds"])?)?,
+        "sample" => return run_sample(parse_options(rest, ["--pid", "--app", "--app-version", "--phase", "--workload", "--out", "--seconds", "--settle", "--interval-ms", "--gpu"])?)?,
+        "frames" => run_frames(parse_options(rest, ["--source", "--rendered", "--render-late", "--encoded", "--encode-missed"])?)?,
+        "sync" => run_sync(parse_options(rest, ["--recording", "--window", "--start-ms", "--end-ms"])?)?,
+        "report" => {
+            let options = parse_options(rest, [])?
+            if options.plain.is_empty() {
+                fail BadUsage { why: "report needs at least one run folder" }
+            }
+            std.sys.Stdio.write_out(report(options.plain)?)?
+        }
+        "--help" => std.sys.Stdio.write_out(USAGE)?,
+        other => fail BadUsage { why: "unknown command $other" },
+    }
+    0
+}
+
+priv fn parse_options(args: Vec<str>, allowed: Vec<str>) -> Options fails { BadUsage } {
+    let options = Options { plain: [], names: [], values: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if !name.starts_with("--") {
+            options.plain.push(name)
+            continue
+        }
+        if !allowed.contains(name) {
+            fail BadUsage { why: "unknown option $name" }
+        }
+        if options.names.contains(name) {
+            fail BadUsage { why: "$name is given twice" }
+        }
+        if i == args.len() {
+            fail BadUsage { why: "$name needs a value" }
+        }
+        options.names.push(name)
+        options.values.push(args[i].clone())
+        i += 1
+    }
+    options
+}
+
+priv fn find_option(o: Options, name: str) -> Option<str> {
+    for i in 0..o.names.len() {
+        if o.names[i] == name {
+            return .Some(o.values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn need_option(o: Options, name: str) -> str fails { BadUsage } {
+    let value = find_option(o, name) ?? ""
+    if value.trim().is_empty() {
+        fail BadUsage { why: "$name is missing" }
+    }
+    value
+}
+
+priv fn count_option(o: Options, name: str) -> Option<u64> fails { BadUsage } {
+    let .Some(text) = find_option(o, name) else {
+        return .None
+    }
+    let n: Option<u64> = try std.num.parse_u64(text)
+    if n is .None {
+        fail BadUsage { why: "$name needs a whole number, not $text" }
+    }
+    n
+}
+
+priv fn number_option(o: Options, name: str) -> Option<f64> fails { BadUsage } {
+    let .Some(text) = find_option(o, name) else {
+        return .None
+    }
+    let n = (try std.num.parse_f64(text)).ok()
+    if n is .Some(x) {
+        if std.f64.is_finite(x) {
+            return n
+        }
+    }
+    fail BadUsage { why: "$name needs a number, not $text" }
+}
+
+priv fn only_folder(o: Options) -> str fails { BadUsage } {
+    if o.plain.len() != 1 {
+        fail BadUsage { why: "give exactly one folder" }
+    }
+    o.plain[0].clone()
+}
+
+priv fn read_workload(path: str) -> Workload needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    let w: Workload = try {
+        std.json.decode(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: path.clone() },
+        std.Malformed { .. } => fail BenchError.Input { why: "$path is not text" },
+        std.json.Bad => fail BenchError.Input { why: "$path is not a valid workload" },
+    }
+    if w.width == 0 || w.height == 0 || w.fps == 0 {
+        fail BenchError.Input { why: "$path needs a width, height and fps above 0" }
+    }
+    w
+}
+
+priv fn write_json(path: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text(path, "${std.json.format_pretty(json) ?? json}\n")?
+}
+
+priv fn run_prepare(options: Options) needs { Commands, std.sys.Fs, std.sys.Stdio } fails { BadUsage, BenchError, std.sys.IoError } {
+    let dir = only_folder(options)?
+    let seconds = count_option(options, "--seconds")? ?? 2100
+    let workload = read_workload(need_option(options, "--workload")?)?
+    std.sys.Stdio.eprintln("Making the marker clip. This can take a few minutes.")
+    prepare(workload, dir, seconds)?
+    std.sys.Stdio.write_out("$dir/overlay.png\n$dir/markers.mkv\n")?
+}
+
+priv fn parse_gpu(text: str) -> GpuChoice fails { BadUsage } {
+    match text {
+        "auto" => .Auto,
+        "off" => .Off,
+        _ => {
+            let index: Option<u64> = try std.num.parse_u64(text)
+            let .Some(index) = index else {
+                fail BadUsage { why: "--gpu is auto, off or a number, not $text" }
+            }
+            .Index { index }
+        }
+    }
+}
+
+priv fn run_sample(options: Options) -> u8 needs { Commands, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadUsage, BenchError, std.sys.IoError } {
+    if !options.plain.is_empty() {
+        fail BadUsage { why: "unexpected ${options.plain[0]}" }
+    }
+    let phase = need_option(options, "--phase")?
+    if phase != "idle" && phase != "recording" {
+        fail BadUsage { why: "--phase is idle or recording, not $phase" }
+    }
+    let .Some(pid) = count_option(options, "--pid")? else {
+        fail BadUsage { why: "--pid is missing" }
+    }
+    let dir = need_option(options, "--out")?
+    let wanted = SampleOptions {
+        pid,
+        seconds: count_option(options, "--seconds")? ?? 1800,
+        settle_seconds: count_option(options, "--settle")? ?? 15,
+        interval_ms: count_option(options, "--interval-ms")? ?? 2000,
+        gpu: parse_gpu(find_option(options, "--gpu") ?? "auto")?,
+    }
+    let plan = Run {
+        schema: 1,
+        app: need_option(options, "--app")?,
+        app_version: need_option(options, "--app-version")?,
+        phase,
+        workload: read_workload(need_option(options, "--workload")?)?,
+        planned_seconds: wanted.seconds,
+        settle_seconds: wanted.settle_seconds,
+        interval_ms: wanted.interval_ms,
+        elapsed_ms: 0,
+        skipped_samples: 0,
+        ended: "unfinished",
+        cpus: 0,
+        gpu: .None,
+        missing: [],
+    }
+    let done = take_samples(wanted, plan, dir)?
+    for line in done.missing {
+        std.sys.Stdio.eprintln("not measured: $line")
+    }
+    if done.ended != "complete" {
+        std.sys.Stdio.eprintln("ghost-bench: the program exited early; $dir keeps what was measured")
+        return 3
+    }
+    std.sys.Stdio.write_out("$dir\n")?
+    0
+}
+
+priv fn need_run(dir: str) needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    if !std.sys.Fs.exists("$dir/run.json")? {
+        fail BenchError.Input { why: "$dir has no run.json" }
+    }
+}
+
+priv fn read_frames(options: Options) -> Frames fails { BadUsage } {
+    let frames = Frames {
+        source: need_option(options, "--source")?,
+        rendered: count_option(options, "--rendered")?,
+        render_late: count_option(options, "--render-late")?,
+        encoded: count_option(options, "--encoded")?,
+        encode_missed: count_option(options, "--encode-missed")?,
+    }
+    if frames.rendered is .None && frames.encoded is .None {
+        fail BadUsage { why: "give --rendered with --render-late, --encoded with --encode-missed, or both" }
+    }
+    check_part(frames.render_late, frames.rendered, "--render-late", "--rendered")?
+    check_part(frames.encode_missed, frames.encoded, "--encode-missed", "--encoded")?
+    frames
+}
+
+// A count without its total, or the other way round, can't be compared.
+priv fn check_part(part: Option<u64>, total: Option<u64>, part_name: str, total_name: str) fails { BadUsage } {
+    if part.is_some() != total.is_some() {
+        fail BadUsage { why: "$part_name and $total_name go together" }
+    }
+    if part is .Some(p) {
+        if total is .Some(t) {
+            if p > t {
+                fail BadUsage { why: "$part_name is higher than $total_name" }
+            }
+        }
+    }
+}
+
+priv fn run_frames(options: Options) needs { std.sys.Fs } fails { BadUsage, BenchError, std.sys.IoError } {
+    let dir = only_folder(options)?
+    let frames = read_frames(options)?
+    need_run(dir)?
+    write_json("$dir/frames.json", std.json.encode(frames))?
+}
+
+priv fn run_sync(options: Options) needs { Commands, std.sys.Fs, std.sys.Stdio } fails { BadUsage, BenchError, std.sys.IoError } {
+    let dir = only_folder(options)?
+    let start = number_option(options, "--start-ms")?
+    let end = number_option(options, "--end-ms")?
+    let recording = find_option(options, "--recording")
+    let window = count_option(options, "--window")?
+    need_run(dir)?
+    let sync = if recording is .Some(file) {
+        if start.is_some() || end.is_some() {
+            fail BadUsage { why: "use --recording, or --start-ms with --end-ms" }
+        }
+        measure_sync(file, window ?? 40)?
+    } else {
+        let .Some(start_ms) = start else {
+            fail BadUsage { why: "use --recording, or --start-ms with --end-ms" }
+        }
+        let .Some(end_ms) = end else {
+            fail BadUsage { why: "--start-ms and --end-ms go together" }
+        }
+        if window.is_some() {
+            fail BadUsage { why: "--window only works with --recording" }
+        }
+        manual_sync(start_ms, end_ms)
+    }
+    write_json("$dir/sync.json", std.json.encode(sync))?
+    std.sys.Stdio.write_out("start ${fixed1(sync.start_ms)} ms, end ${fixed1(sync.end_ms)} ms, drift ${fixed1(sync.drift_ms)} ms\n")?
+}

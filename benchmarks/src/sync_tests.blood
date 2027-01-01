@@ -1,0 +1,208 @@
+namespace ghost_bench
+
+priv fn sync_workload() -> Workload {
+    Workload { id: "w", width: 1280, height: 720, fps: 60, source: "", crop: "", overlay: "", audio: "", video_encoder: "", audio_encoder: "", container: "mkv" }
+}
+
+priv fn sync_frame(at: f64, level: u64) -> str {
+    "frame:0    pts:0      pts_time:${std.text.fmt_f64_fixed(at, 3)}\nlavfi.signalstats.YAVG=$level\n"
+}
+
+priv fn sync_frames(flashes: Vec<f64>) -> str {
+    let out = ""
+    for at in flashes {
+        out.push(sync_frame(at - 0.1, 16))
+        out.push(sync_frame(at, 235))
+    }
+    out
+}
+
+priv fn sync_silences(ends: Vec<f64>, late: f64) -> str {
+    let out = ""
+    for at in ends {
+        out.push("[silencedetect @ 0x1] silence_end: ${std.text.fmt_f64_fixed(at + late, 6)} | silence_duration: 3.9\n")
+    }
+    out
+}
+
+priv fn sync_times() -> Vec<f64> {
+    [2.0, 6.0, 10.0, 14.0, 18.0, 22.0, 26.0]
+}
+
+priv fn sync_probe(rate: str, duration: str, with_audio: bool) -> str {
+    let audio = if with_audio { ",{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}" } else { "" }
+    "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":1280,\"height\":720,\"avg_frame_rate\":\"$rate\"}$audio],\"format\":{$duration}}"
+}
+
+priv fn sync_why(error: Option<BenchError>) -> str {
+    match error {
+        .Some(e) => e.message(),
+        .None => "",
+    }
+}
+
+priv fn sync_prepare_why(dir: str, seconds: u64) -> str needs { Commands, std.sys.Fs } {
+    try {
+        prepare(sync_workload(), dir, seconds)?
+        ""
+    } catch {
+        BenchError.Input { why } => why.clone(),
+        BenchError.Tool { why } => why.clone(),
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+// A 600 s recording whose sound is 80 ms late by the end.
+layer SyncDrifting: Commands {
+    fn run(tool: str, args: [str], _seconds: u64) -> Ran fails { BenchError } {
+        if tool == "ffprobe" {
+            return Ran { ok: true, stdout: sync_probe("60/1", "\"duration\":\"600.000000\"", true), stderr: "" }
+        }
+        let late: f64 = if args.to_vec().contains("0.000") {
+            0.0
+        } else if args.to_vec().contains("570.000") {
+            0.08
+        } else {
+            fail BenchError.Tool { why: "unexpected window" }
+        }
+        // The last line is the silence that ffmpeg ends at the end of its input.
+        let silences = sync_silences(sync_times(), late)
+        silences.push(sync_silences([30.0], 0.0))
+        Ran { ok: true, stdout: sync_frames(sync_times()), stderr: silences }
+    }
+}
+
+layer SyncSparse: Commands {
+    fn run(tool: str, _args: [str], _seconds: u64) -> Ran fails { BenchError } {
+        if tool == "ffprobe" {
+            return Ran { ok: true, stdout: sync_probe("60/1", "\"duration\":\"600.000000\"", true), stderr: "" }
+        }
+        Ran { ok: true, stdout: sync_frames([2.0, 6.0]), stderr: sync_silences([2.0, 6.0], 0.0) }
+    }
+}
+
+layer SyncUnused: Commands {
+    fn run(_tool: str, _args: [str], _seconds: u64) -> Ran fails { BenchError } {
+        fail BenchError.Tool { why: "nothing should run" }
+    }
+}
+
+priv fn sync_make(args: [str]) needs { std.sys.Fs } fails { BenchError } {
+    let path = args[args.len() - 1].replace("file:", "")
+    write_text(path, "made") catch { std.sys.IoError { .. } => fail BenchError.Tool { why: "could not write $path" } }
+}
+
+// Makes each file. Succeeds only if 121 s is looped as three minutes.
+layer SyncBuilds: Commands needs { std.sys.Fs } {
+    fn run(_tool: str, args: [str], _seconds: u64) -> Ran fails { BenchError } {
+        sync_make(args)?
+        let ok = !args.to_vec().contains("-stream_loop") || args.to_vec().contains("2")
+        Ran { ok, stdout: "", stderr: "" }
+    }
+}
+
+// Leaves a half-made segment behind.
+layer SyncBreaks: Commands needs { std.sys.Fs } {
+    fn run(_tool: str, args: [str], _seconds: u64) -> Ran fails { BenchError } {
+        sync_make(args)?
+        if args.to_vec().contains("-filter_complex") {
+            return Ran { ok: false, stdout: "", stderr: "\nUnknown encoder 'libx264'\n" }
+        }
+        Ran { ok: true, stdout: "", stderr: "" }
+    }
+}
+
+test "a flash starts at the first bright frame after a dark one, never at a bright opening" {
+    let frames = sync_frame(0.0, 235)
+    frames.push(sync_frame(1.0, 16))
+    frames.push(sync_frame(2.0, 235))
+    frames.push(sync_frame(2.5, 235))
+    assert mark_flashes(frames) == [2.0]
+}
+
+test "the silence that ends with the window is not a beep" {
+    assert mark_beeps(sync_silences([2.0, 6.0, 29.98], 0.0), 30.0) == [2.0, 6.0]
+}
+
+test "flashes pair with late and early sound, away from the window edges" {
+    let offsets = mark_pair([0.5, 2.0, 6.0, 10.0, 29.5], [0.5, 2.05, 5.96, 11.5, 29.5], 30.0)
+    assert offsets.len() == 2
+    assert clip_round(offsets[0]) == 50.0
+    assert clip_round(offsets[1]) == -40.0
+}
+
+test "a recording with too few markers is refused and says what was found" {
+    provide { SyncSparse } {
+        let why = sync_why((try measure_sync("rec.mkv", 30)).err())
+        assert why.contains("start window: 2 flashes, 2 beeps, 2 pairs")
+    }
+}
+
+test "a probe without a duration or sound is refused by name" {
+    assert sync_why((try clip_parse_probe(sync_probe("60/1", "", true))).err()).contains("no duration")
+    assert sync_why((try clip_parse_probe(sync_probe("60/1", "\"duration\":\"9.0\"", false))).err()).contains("no audio")
+    assert sync_why((try clip_parse_probe("{\"streams\":[],\"format\":{}}")).err()).contains("no video")
+}
+
+test "an unknown frame rate is missing rather than zero" {
+    let info = clip_parse_probe(sync_probe("0/0", "\"duration\":\"9.0\"", true))?
+    assert info.fps == .None
+    assert info.duration_s == 9.0
+}
+
+test "sound that arrives 80 ms later at the end is an 80 ms drift" {
+    provide { SyncDrifting } {
+        let sync = measure_sync("rec.mkv", 30)?
+        assert sync.start_ms == 0.0
+        assert sync.end_ms == 80.0
+        assert sync.drift_ms == 80.0
+        assert sync.frame_ms == .Some(16.7)
+        assert sync.start == .Some(SyncPoint { at_s: 15.0, offset_ms: 0.0, min_ms: 0.0, max_ms: 0.0, markers: 7 })
+        assert sync.end == .Some(SyncPoint { at_s: 585.0, offset_ms: 80.0, min_ms: 80.0, max_ms: 80.0, markers: 7 })
+    }
+}
+
+test "a sync window outside 20 to 300 seconds is refused before anything runs" {
+    provide { SyncUnused } {
+        let windows: Vec<u64> = [19, 301]
+        for window in windows {
+            assert sync_why((try measure_sync("rec.mkv", window)).err()).contains("--window")
+        }
+    }
+}
+
+test "offsets read by hand give the drift and nothing else" {
+    let sync = manual_sync(10.0, -15.5)
+    assert sync.method == "manual"
+    assert sync.drift_ms == -25.5
+    assert sync.frame_ms == .None && sync.start == .None && sync.end == .None && sync.recording == .None
+}
+
+test "preparing never overwrites or removes a file it did not make" {
+    for name in ["overlay.png", "markers.mkv", ".ghost-bench-segment.mkv"] {
+        provide { std.sys.MemFs, SyncUnused } {
+            std.sys.Fs.make_dir_all("/clip")?
+            write_text("/clip/$name", "mine")?
+            assert sync_prepare_why("/clip", 60).contains("already exists")
+            assert std.sys.Fs.read_text("/clip/$name")? == "mine"
+        }
+    }
+}
+
+test "preparing loops whole minutes and removes the segment" {
+    provide { std.sys.MemFs, SyncBuilds } {
+        std.sys.Fs.make_dir_all("/clip")?
+        assert sync_prepare_why("/clip", 121) == ""
+        let left = std.sys.Fs.list("/clip")?
+        assert left.len() == 2
+        assert std.sys.Fs.exists("/clip/markers.mkv")?
+    }
+}
+
+test "preparing cleans up and names the error when a step fails" {
+    provide { std.sys.MemFs, SyncBreaks } {
+        std.sys.Fs.make_dir_all("/clip")?
+        assert sync_prepare_why("/clip", 60) == "ffmpeg failed: Unknown encoder 'libx264'"
+        assert std.sys.Fs.list("/clip")?.is_empty()
+    }
+}
