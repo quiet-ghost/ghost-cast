@@ -1,0 +1,6 @@
+Package {
+    name: "ghost_bench"
+    version: "0.0.0"
+    entry: "ghost_bench.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+}

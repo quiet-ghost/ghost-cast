@@ -1,0 +1,13 @@
+{
+  "id": "1440p60-hevc",
+  "width": 2560,
+  "height": 1440,
+  "fps": 60,
+  "source": "markers.mkv, full screen at 2560x1440 and 60 Hz, as the only capture source",
+  "crop": "160 px left and right, 90 px top and bottom, then scaled back to fill the canvas",
+  "overlay": "overlay.png on top, full canvas, not animated",
+  "audio": "one input carrying the clip's sound, 48 kHz stereo, no filters",
+  "video_encoder": "NVENC HEVC, 8-bit 4:2:0, constant QP 20, preset P5, high quality, single pass, keyframe every 2 s, 2 B-frames",
+  "audio_encoder": "AAC 192 kbit/s",
+  "container": "mkv"
+}

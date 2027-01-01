@@ -73,8 +73,9 @@ scripts/check.sh    # full checks before handing off code
 ```
 
 The full check runs the toolchain pin check, Blood check, lint, tests, the PR
-check tests, and `tests/update.sh`, which builds and exercises both Linux
-packages. Report skipped tools separately from passes. For docs-only changes,
+check tests, the same checks for the `benchmarks/` package with `tests/bench.sh`
+(its clip tests need `ffmpeg`), and `tests/update.sh`, which builds and exercises
+both Linux packages. Report skipped tools separately from passes. For docs-only changes,
 verify the referenced files, links, and commands instead.
 
 ## Packaging and privacy

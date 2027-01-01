@@ -28,6 +28,7 @@
 /secrets/
 
 # Recordings and local captures
+/benchmarks/results/
 *.mkv
 *.mp4
 *.flv

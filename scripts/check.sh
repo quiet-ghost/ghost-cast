@@ -17,6 +17,7 @@ step() {
 
 step 'private folders stay out of git'
 git check-ignore -q --no-index docs/probe || die "docs/ is not ignored by git"
+git check-ignore -q --no-index benchmarks/results/probe || die "benchmarks/results/ is not ignored by git"
 private="$(git ls-files --cached --others --exclude-standard -- docs reports research_notes)"
 if [[ -n $private ]]; then
     printf '%s\n' "$private" >&2
@@ -73,6 +74,11 @@ step 'blood lint'
 blood lint
 step 'blood test'
 blood test
+
+step 'benchmark tool'
+# Its own package, so it stays out of the app. It has no pin of its own to drift.
+(cd -- benchmarks && export BLOOD_TOOLCHAIN="$pin" && blood check && blood lint && blood test)
+BLOOD_TOOLCHAIN="$pin" bash tests/bench.sh
 
 step 'update tests'
 bash tests/update.sh

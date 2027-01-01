@@ -31,10 +31,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-blood
-      - name: Install minisign
+      - name: Install minisign and ffmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends minisign
+          sudo apt-get install --yes --no-install-recommends minisign ffmpeg
       - name: Run checks
         env:
           CI: "true"

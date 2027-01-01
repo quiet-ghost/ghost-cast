@@ -1,0 +1,549 @@
+namespace ghost_bench
+
+@derive(Copy, Eq, Show)
+pub enum GpuChoice {
+    Auto,
+    Index { index: u64 },
+    Off,
+}
+
+@derive(Copy)
+pub struct SampleOptions {
+    pid: u64,
+    seconds: u64,
+    settle_seconds: u64,
+    interval_ms: u64,
+    gpu: GpuChoice,
+}
+
+/// What `/proc/PID/stat` says about one process.
+@derive(Copy, Eq, Show)
+priv struct ProcStat {
+    ppid: u64,
+    /// User and system time, in clock ticks.
+    ticks: u64,
+    /// Tells a reused pid apart.
+    start: u64,
+    rss_pages: u64,
+    /// A zombie or dead process.
+    gone: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProcUsage {
+    processes: u64,
+    ticks: u64,
+    rss_pages: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ProcCpu {
+    busy: u64,
+    total: u64,
+}
+
+@derive(Eq, Show)
+priv enum SmiPick {
+    Use { gpu: Gpu },
+    Without { why: str },
+}
+
+@derive(Copy, Eq, Show)
+priv struct SmiUsage {
+    gpu_pct: Option<f64>,
+    encoder_pct: Option<f64>,
+    memory_mb: Option<f64>,
+}
+
+/// Samples the target until the time is up or it exits, one row at a time.
+pub fn take_samples(options: SampleOptions, move run: Run, dir: str) -> Run needs { Commands, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BenchError, std.sys.IoError } {
+    proc_check(options)?
+    for name in ["run.json", "samples.csv"] {
+        if std.sys.Fs.exists("$dir/$name")? {
+            fail BenchError.Input { why: "$dir already holds a run" }
+        }
+    }
+    let hz = proc_getconf("CLK_TCK")?
+    let page = proc_getconf("PAGESIZE")?
+    let pid = options.pid
+    let .Some(found) = proc_read(pid) else {
+        fail BenchError.Input { why: "no running process has id $pid" }
+    }
+    if found.gone {
+        fail BenchError.Input { why: "no running process has id $pid" }
+    }
+    let gpu_index: Option<u64> = .None
+    match smi_find(options.gpu)? {
+        .Use { gpu } => {
+            gpu_index = .Some(gpu.index)
+            run.gpu = .Some(gpu.clone())
+        }
+        .Without { why } => {
+            run.gpu = .None
+            run.missing.push("GPU: $why")
+        }
+    }
+    run.cpus = proc_cpu_count(proc_stat_file()?)
+    run.ended = "unfinished"
+    std.sys.Fs.make_dir_all(dir)?
+    write_text("$dir/samples.csv", "$CSV_HEADER\n")?
+    proc_save(run, dir)?
+
+    std.sys.Stdio.eprintln("settling for ${options.settle_seconds} s, then sampling for ${options.seconds} s")
+    std.time.sleep(std.time.nanos(options.settle_seconds * 1_000_000_000))
+    let timer = std.time.Timer.start()
+    let previous = proc_scan()?
+    let previous_cpu = proc_system()?
+    let previous_ns: u64 = 0
+
+    let interval_ns = options.interval_ms * 1_000_000
+    let count = options.seconds * 1000 / options.interval_ms
+    let rows: Vec<Sample> = []
+    let ended = "complete"
+    let k: u64 = 1
+    run.elapsed_ms = 0
+    while k <= count {
+        let due_ns = k * interval_ns
+        let early_ns = due_ns.saturating_sub(timer.elapsed_ns())
+        std.time.sleep(std.time.nanos(early_ns))
+        let at_ns = timer.elapsed_ns()
+        let scan = proc_scan()?
+        if !proc_alive(scan, pid, found.start) {
+            ended = "target exited"
+            break
+        }
+        let cpu = proc_system()?
+        let tree = proc_tree(scan, pid)
+        let usage = proc_usage(previous, scan, tree)
+        let gpu = smi_sample(gpu_index, tree)
+        let row = Sample {
+            t_ms: at_ns / 1_000_000,
+            processes: usage.processes,
+            cpu_pct: proc_cpu_pct(usage.ticks, hz, at_ns - previous_ns),
+            // Shared pages are counted once for each process that maps them.
+            rss_mb: usage.rss_pages.to_f64() * page.to_f64() / 1_048_576.0,
+            system_cpu_pct: proc_system_pct(previous_cpu, cpu),
+            gpu_pct: gpu.0.gpu_pct,
+            gpu_encoder_pct: gpu.0.encoder_pct,
+            gpu_memory_mb: gpu.0.memory_mb,
+            process_gpu_pct: gpu.1.gpu_pct,
+            process_encoder_pct: gpu.1.encoder_pct,
+            process_gpu_memory_mb: gpu.1.memory_mb,
+        }
+        append_text("$dir/samples.csv", "${row.to_csv()}\n")?
+        run.elapsed_ms = row.t_ms
+        rows.push(row)
+        previous = scan
+        previous_cpu = cpu
+        previous_ns = at_ns
+
+        let next = proc_next_due(k, timer.elapsed_ns(), interval_ns)
+        let reached = if next > count { count + 1 } else { next }
+        run.skipped_samples += reached.saturating_sub(k + 1)
+        k = next
+    }
+
+    run.ended = ended.clone()
+    if gpu_index.is_some() && !rows.is_empty() {
+        for line in smi_gaps(rows) {
+            run.missing.push(line.clone())
+        }
+    }
+    proc_save(run, dir)?
+    run
+}
+
+priv fn proc_check(options: SampleOptions) fails { BenchError } {
+    // A week, which also keeps the nanosecond sums in range.
+    let longest: u64 = 604_800
+    if options.seconds == 0 || options.seconds > longest {
+        fail BenchError.Input { why: "--seconds must be from 1 to $longest" }
+    }
+    if options.settle_seconds > longest {
+        fail BenchError.Input { why: "--settle must be at most $longest" }
+    }
+    if options.interval_ms < 200 {
+        fail BenchError.Input { why: "--interval-ms must be at least 200" }
+    }
+    if options.interval_ms > options.seconds * 1000 {
+        fail BenchError.Input { why: "--interval-ms is longer than --seconds" }
+    }
+}
+
+priv fn proc_save(run: Run, dir: str) needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    let text = try {
+        std.json.format_pretty(std.json.encode(run))?
+    } catch {
+        std.json.Bad { at, .. } => fail BenchError.Tool { why: "could not write run.json: bad JSON at byte $at" },
+    }
+    write_text("$dir/run.json", "$text\n")?
+}
+
+priv fn proc_number(text: str) -> Option<u64> {
+    try std.num.parse_u64(text)
+}
+
+priv fn proc_getconf(name: str) -> u64 needs { Commands } fails { BenchError } {
+    let ran = Commands.run("getconf", [name.clone()], 10)?
+    if ran.ok {
+        if proc_number(ran.stdout.trim()) is .Some(n) {
+            if n > 0 {
+                return n
+            }
+        }
+    }
+    fail BenchError.Tool { why: "getconf $name gave no usable number" }
+}
+
+/// The command name may hold spaces and parentheses, so fields start after the last `)`.
+priv fn proc_parse_stat(bytes: [u8]) -> Option<ProcStat> {
+    let after: u64 = bytes.len()
+    while after > 0 && bytes[after - 1] != ')' {
+        after -= 1
+    }
+    if after == 0 {
+        return .None
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes[after..bytes.len()])
+    let .Some(rest) = text else { return .None }
+    // `f[0]` is field 3 of proc(5).
+    let f = std.text.split_whitespace(rest)
+    if f.len() < 22 {
+        return .None
+    }
+    let ppid = proc_number(f[1])?
+    let utime = proc_number(f[11])?
+    let stime = proc_number(f[12])?
+    let start = proc_number(f[19])?
+    let rss_pages = proc_number(f[21])?
+    .Some(ProcStat { ppid, ticks: utime + stime, start, rss_pages, gone: f[0] == "Z" || f[0] == "X" })
+}
+
+/// `.None` once the process is gone.
+priv fn proc_read(pid: u64) -> Option<ProcStat> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read("/proc/$pid/stat")
+    match bytes {
+        .Some(b) => proc_parse_stat(b),
+        .None => .None,
+    }
+}
+
+priv fn proc_scan() -> Map<u64, ProcStat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Map<u64, ProcStat> = Map.new()
+    let entries = std.sys.Fs.list("/proc")?
+    for entry in entries {
+        let .Some(pid) = proc_number(entry.name) else { continue }
+        if proc_read(pid) is .Some(stat) {
+            all.insert(pid, stat)
+        }
+    }
+    all
+}
+
+priv fn proc_alive(scan: Map<u64, ProcStat>, pid: u64, start: u64) -> bool {
+    match scan.lookup(pid) {
+        .Some(s) => !s.gone && s.start == start,
+        .None => false,
+    }
+}
+
+/// The target and its descendants. Only ever adds, so a loop of parents ends.
+priv fn proc_tree(all: Map<u64, ProcStat>, root: u64) -> Set<u64> {
+    let tree: Set<u64> = Set.new()
+    if all.contains(root) {
+        let _ = tree.insert(root)
+    }
+    let grew = true
+    while grew {
+        grew = false
+        for pid in all.keys_view() {
+            if all.lookup(pid) is .Some(s) {
+                if tree.contains(s.ppid) && !tree.contains(pid) {
+                    let _ = tree.insert(pid)
+                    grew = true
+                }
+            }
+        }
+    }
+    tree
+}
+
+/// CPU ticks spent since `previous`. A child's last moments before it exits are missed.
+priv fn proc_usage(previous: Map<u64, ProcStat>, now: Map<u64, ProcStat>, tree: Set<u64>) -> ProcUsage {
+    let processes: u64 = 0
+    let ticks: u64 = 0
+    let rss_pages: u64 = 0
+    for pid in tree.items_view() {
+        let .Some(s) = now.lookup(pid) else { continue }
+        processes += 1
+        rss_pages += s.rss_pages
+        ticks += match previous.lookup(pid) {
+            .Some(old) if old.start == s.start => s.ticks.saturating_sub(old.ticks),
+            _ => s.ticks,
+        }
+    }
+    ProcUsage { processes, ticks, rss_pages }
+}
+
+priv fn proc_cpu_pct(ticks: u64, hz: u64, interval_ns: u64) -> f64 {
+    if interval_ns == 0 {
+        return 0.0
+    }
+    ticks.to_f64() / hz.to_f64() / (interval_ns.to_f64() / 1_000_000_000.0) * 100.0
+}
+
+priv fn proc_stat_file() -> str needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    try {
+        std.sys.Fs.read_text("/proc/stat")?
+    } catch {
+        std.Malformed { .. } => fail BenchError.Tool { why: "/proc/stat is not text" },
+        _ => ?
+    }
+}
+
+/// Guest time is already inside user time, so only the first eight numbers count.
+priv fn proc_parse_cpu(stat: str) -> Option<ProcCpu> {
+    for line in stat.lines() {
+        if !line.starts_with("cpu ") {
+            continue
+        }
+        let f = std.text.split_whitespace(line)
+        if f.len() < 9 {
+            return .None
+        }
+        let total: u64 = 0
+        let idle: u64 = 0
+        for i in 1..=8 {
+            let n = proc_number(f[i])?
+            total += n
+            // idle and iowait
+            if i == 4 || i == 5 {
+                idle += n
+            }
+        }
+        return .Some(ProcCpu { busy: total - idle, total })
+    }
+    .None
+}
+
+priv fn proc_cpu_count(stat: str) -> u64 {
+    let cpus: u64 = 0
+    for line in stat.lines() {
+        if line.starts_with("cpu") && !line.starts_with("cpu ") {
+            cpus += 1
+        }
+    }
+    cpus
+}
+
+priv fn proc_system() -> ProcCpu needs { std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    let .Some(cpu) = proc_parse_cpu(proc_stat_file()?) else {
+        fail BenchError.Tool { why: "/proc/stat has no cpu line" }
+    }
+    cpu
+}
+
+priv fn proc_system_pct(before: ProcCpu, after: ProcCpu) -> f64 {
+    let total = after.total.saturating_sub(before.total)
+    if total == 0 {
+        return 0.0
+    }
+    // iowait can go backwards, which would put busy above the total.
+    let busy = after.busy.saturating_sub(before.busy)
+    if busy > total {
+        return 100.0
+    }
+    busy.to_f64() / total.to_f64() * 100.0
+}
+
+/// The first sample still due: any that came due during the last one are passed over.
+priv fn proc_next_due(k: u64, elapsed_ns: u64, interval_ns: u64) -> u64 {
+    let due = (elapsed_ns + interval_ns - 1) / interval_ns
+    if due > k + 1 { due } else { k + 1 }
+}
+
+/// `index, name, driver, memory` rows; `.None` if any can't be read.
+priv fn smi_parse_gpus(text: str) -> Option<Vec<Gpu>> {
+    let gpus: Vec<Gpu> = []
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let f = std.text.split(line, ",")
+        if f.len() != 4 {
+            return .None
+        }
+        let index = proc_number(f[0].trim())?
+        let memory_mb = proc_number(f[3].trim())?
+        gpus.push(Gpu { index, name: f[1].trim().clone(), driver: f[2].trim().clone(), memory_mb })
+    }
+    .Some(gpus)
+}
+
+priv fn smi_list() -> Vec<Gpu> needs { Commands } fails { BenchError } {
+    let ran = Commands.run("nvidia-smi", ["--query-gpu=index,name,driver_version,memory.total", "--format=csv,noheader,nounits"], 15)?
+    if !ran.ok {
+        let said = if ran.stderr.trim().is_empty() { ran.stdout.trim() } else { ran.stderr.trim() }
+        let first = said.lines().get_cloned(0) ?? "no reason given"
+        fail BenchError.Tool { why: "nvidia-smi failed: $first" }
+    }
+    let .Some(gpus) = smi_parse_gpus(ran.stdout) else {
+        fail BenchError.Tool { why: "nvidia-smi printed a GPU list that can't be read" }
+    }
+    gpus
+}
+
+priv fn smi_find(choice: GpuChoice) -> SmiPick needs { Commands } fails { BenchError } {
+    match choice {
+        .Off => .Without { why: "turned off with --gpu off" },
+        .Index { index } => {
+            let gpus = smi_list()?
+            for g in gpus {
+                if g.index == index {
+                    return .Use { gpu: g.clone() }
+                }
+            }
+            fail BenchError.Input { why: "nvidia-smi lists no GPU $index" }
+        }
+        .Auto => match (try smi_list()) {
+            .Ok(gpus) => smi_only(gpus)?,
+            .Err(e) => .Without { why: e.message() },
+        },
+    }
+}
+
+priv fn smi_only(gpus: Vec<Gpu>) -> SmiPick fails { BenchError } {
+    if gpus.is_empty() {
+        return .Without { why: "nvidia-smi lists no GPU" }
+    }
+    if gpus.len() == 1 {
+        return .Use { gpu: gpus[0].clone() }
+    }
+    let indexes: Vec<str> = []
+    for g in gpus {
+        indexes.push("${g.index}")
+    }
+    fail BenchError.Input { why: "there are several GPUs (${std.text.join(indexes, ", ")}); pick one with --gpu N" }
+}
+
+/// `[N/A]`, `[Not Supported]` and `-` are no value.
+priv fn smi_value(text: str) -> Option<f64> {
+    let parsed: Option<f64> = try std.num.parse_f64(text.trim())
+    match parsed {
+        .Some(x) if std.f64.is_finite(x) && x >= 0.0 => .Some(x),
+        _ => .None,
+    }
+}
+
+priv fn smi_none() -> SmiUsage {
+    SmiUsage { gpu_pct: .None, encoder_pct: .None, memory_mb: .None }
+}
+
+priv fn smi_parse_usage(text: str) -> SmiUsage {
+    let f = std.text.split(text.trim(), ",")
+    if f.len() != 3 {
+        return smi_none()
+    }
+    SmiUsage { gpu_pct: smi_value(f[0]), encoder_pct: smi_value(f[1]), memory_mb: smi_value(f[2]) }
+}
+
+priv fn smi_cell(names: Vec<str>, row: Vec<str>, want: str) -> str {
+    for i in 0..names.len() {
+        if names[i] == want && i < row.len() {
+            return row[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn smi_add(sum: Option<f64>, value: Option<f64>) -> Option<f64> {
+    match value {
+        .Some(x) => .Some((sum ?? 0.0) + x),
+        .None => sum,
+    }
+}
+
+/// The tree's share from `nvidia-smi pmon`. Columns are found by name since drivers add some.
+priv fn smi_parse_pmon(text: str, tree: Set<u64>) -> SmiUsage {
+    let names: Vec<str> = []
+    let sum = smi_none()
+    for line in text.lines() {
+        if line.starts_with("#") {
+            // The first header line names the columns; the second gives units.
+            if names.is_empty() {
+                names = std.text.split_whitespace(line[1..line.len()])
+            }
+            continue
+        }
+        let row = std.text.split_whitespace(line)
+        let .Some(pid) = proc_number(smi_cell(names, row, "pid")) else { continue }
+        if !tree.contains(pid) {
+            continue
+        }
+        sum.gpu_pct = smi_add(sum.gpu_pct, smi_value(smi_cell(names, row, "sm")))
+        sum.encoder_pct = smi_add(sum.encoder_pct, smi_value(smi_cell(names, row, "enc")))
+        sum.memory_mb = smi_add(sum.memory_mb, smi_value(smi_cell(names, row, "fb")))
+    }
+    sum
+}
+
+/// `.None` when `nvidia-smi` can't answer this time.
+priv fn smi_ask(args: [str]) -> Option<str> needs { Commands } {
+    let ran: Option<Ran> = try Commands.run("nvidia-smi", args, 10)
+    match ran {
+        .Some(r) if r.ok => .Some(r.stdout.clone()),
+        _ => .None,
+    }
+}
+
+/// The whole GPU, then the tree's share of it.
+priv fn smi_sample(index: Option<u64>, tree: Set<u64>) -> (SmiUsage, SmiUsage) needs { Commands } {
+    let .Some(i) = index else { return (smi_none(), smi_none()) }
+    let whole = match smi_ask(["-i", "$i", "--query-gpu=utilization.gpu,utilization.encoder,memory.used", "--format=csv,noheader,nounits"]) {
+        .Some(text) => smi_parse_usage(text),
+        .None => smi_none(),
+    }
+    let mine = match smi_ask(["pmon", "-i", "$i", "-s", "um", "-c", "1"]) {
+        .Some(text) => smi_parse_pmon(text, tree),
+        .None => smi_none(),
+    }
+    (whole, mine)
+}
+
+/// A line for each GPU metric that had no value in any row.
+priv fn smi_gaps(rows: Vec<Sample>) -> Vec<str> {
+    let gpu = false
+    let encoder = false
+    let memory = false
+    let own_gpu = false
+    let own_encoder = false
+    let own_memory = false
+    for r in rows {
+        gpu = gpu || r.gpu_pct.is_some()
+        encoder = encoder || r.gpu_encoder_pct.is_some()
+        memory = memory || r.gpu_memory_mb.is_some()
+        own_gpu = own_gpu || r.process_gpu_pct.is_some()
+        own_encoder = own_encoder || r.process_encoder_pct.is_some()
+        own_memory = own_memory || r.process_gpu_memory_mb.is_some()
+    }
+    let lines: Vec<str> = []
+    if !gpu {
+        lines.push("GPU use: the driver gave no values for this GPU")
+    }
+    if !encoder {
+        lines.push("GPU encoder use: the driver gave no values for this GPU")
+    }
+    if !memory {
+        lines.push("GPU memory: the driver gave no values for this GPU")
+    }
+    if !own_gpu {
+        lines.push("process GPU use: the driver gave no values for this process")
+    }
+    if !own_encoder {
+        lines.push("process encoder use: the driver gave no values for this process")
+    }
+    if !own_memory {
+        lines.push("process GPU memory: the driver gave no values for this process")
+    }
+    lines
+}

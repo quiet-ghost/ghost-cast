@@ -1,0 +1,297 @@
+namespace ghost_bench
+
+// The marker clip flashes and beeps for 0.1 s every 4 s, from 2 s in.
+
+priv struct ClipInfo {
+    duration_s: f64,
+    width: u64,
+    height: u64,
+    fps: Option<f64>,
+    video_codec: str,
+    audio_codec: str,
+}
+
+priv struct ClipVideo {
+    width: u64,
+    height: u64,
+    fps: Option<f64>,
+    codec: str,
+}
+
+/// Writes `overlay.png` and `markers.mkv` into `dir`. Neither may exist yet.
+pub fn prepare(workload: Workload, dir: str, seconds: u64) needs { Commands, std.sys.Fs } fails { BenchError, std.sys.IoError } {
+    if seconds == 0 || seconds > 14400 {
+        fail BenchError.Input { why: "--seconds must be between 1 and 14400" }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let overlay = "$dir/overlay.png"
+    let segment = "$dir/.ghost-bench-segment.mkv"
+    let movie = "$dir/markers.mkv"
+    for path in [overlay.clone(), segment.clone(), movie.clone()] {
+        if std.sys.Fs.exists(path)? {
+            fail BenchError.Input { why: "$path already exists" }
+        }
+    }
+    defer { let _ = clip_discard(segment) }
+    // None existed above, so anything there after a failure is ours and half made.
+    errdefer { let _ = clip_discard(overlay) }
+    errdefer { let _ = clip_discard(movie) }
+
+    let w = workload.width
+    let h = workload.height
+    let fps = workload.fps
+    let _ = clip_run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "color=c=black@0.0:size=${w}x${h},format=rgba,drawbox=x=0:y=0:w=iw:h=ih/10:color=0x2050a0@0.6:t=fill:replace=1,drawbox=x=0:y=ih*9/10:w=iw:h=ih/10:color=0xa05020@0.4:t=fill:replace=1", "-frames:v", "1", "file:$overlay"], 60)?
+    let _ = clip_run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc2=size=${w}x${h}:rate=${fps}:duration=60", "-f", "lavfi", "-i", r"aevalsrc=if(lt(mod(t+2\,4)\,0.1)\,0.5*sin(2*PI*1000*t)\,0):s=48000:d=60", "-filter_complex", "[0:v]drawbox=x=iw/3:y=ih/3:w=iw/3:h=ih/3:color=black:t=fill,drawbox=x=iw/3:y=ih/3:w=iw/3:h=ih/3:color=white:t=fill:enable='lt(mod(t+2,4),0.1)',format=yuv420p[v]", "-map", "[v]", "-map", "1:a", "-c:v", "libx264", "-preset", "veryfast", "-crf", "30", "-g", "${fps * 2}", "-c:a", "flac", "file:$segment"], 3600)?
+    let repeats = (seconds + 59) / 60 - 1
+    let _ = clip_run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-stream_loop", "$repeats", "-i", "file:$segment", "-c", "copy", "file:$movie"], 1800)?
+}
+
+/// Reads the marker clip's flashes and beeps at both ends of a recording.
+pub fn measure_sync(recording: str, window: u64) -> Sync needs { Commands } fails { BenchError } {
+    if window < 20 || window > 300 {
+        fail BenchError.Input { why: "--window must be between 20 and 300 seconds" }
+    }
+    let probe = clip_run("ffprobe", ["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate", "-of", "json", "file:$recording"], 120)?
+    let info = clip_parse_probe(probe.stdout)?
+    let span = window.to_f64()
+    if info.duration_s < 2.0 * span {
+        fail BenchError.Input { why: "the recording is ${fixed1(info.duration_s)} s long, and --window $window needs at least ${window * 2} s" }
+    }
+    let last_s = info.duration_s - span
+    let start = mark_point(clip_window(recording, window, 0.0)?, 0.0, span, "start")?
+    let end = mark_point(clip_window(recording, window, last_s)?, last_s, span, "end")?
+    // Without a frame rate there is nothing true to put in `Recording.fps`.
+    let described: Option<Recording> = match info.fps {
+        .Some(fps) => .Some(Recording { duration_s: clip_round(info.duration_s), width: info.width, height: info.height, fps, video_codec: info.video_codec.clone(), audio_codec: info.audio_codec.clone() }),
+        .None => .None,
+    }
+    let frame_ms: Option<f64> = match info.fps {
+        .Some(fps) => .Some(clip_round(1000.0 / fps)),
+        .None => .None,
+    }
+    Sync {
+        method: "markers",
+        start_ms: start.offset_ms,
+        end_ms: end.offset_ms,
+        drift_ms: clip_round(end.offset_ms - start.offset_ms),
+        frame_ms,
+        start: .Some(start),
+        end: .Some(end),
+        recording: described,
+    }
+}
+
+/// Two offsets read by hand, such as from a video editor.
+pub fn manual_sync(start_ms: f64, end_ms: f64) -> Sync {
+    Sync { method: "manual", start_ms, end_ms, drift_ms: clip_round(end_ms - start_ms), frame_ms: .None, start: .None, end: .None, recording: .None }
+}
+
+priv fn clip_run(tool: str, args: [str], seconds: u64) -> Ran needs { Commands } fails { BenchError } {
+    let ran = Commands.run(tool, args, seconds)?
+    if !ran.ok {
+        fail BenchError.Tool { why: "$tool failed: ${clip_complaint(ran.stderr)}" }
+    }
+    ran
+}
+
+// ffmpeg may print what it read before it says what went wrong.
+priv fn clip_complaint(stderr: str) -> str {
+    let first = ""
+    for line in stderr.lines() {
+        let text = line.trim()
+        if text.contains("rror") || text.contains("nvalid") || text.contains("No such") {
+            return text.clone()
+        }
+        if first.is_empty() {
+            first = text.clone()
+        }
+    }
+    if first.is_empty() {
+        "no error message"
+    } else {
+        first
+    }
+}
+
+/// Whether nothing is left at `path`. A failed cleanup must not hide the real error.
+priv fn clip_discard(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn clip_round(x: f64) -> f64 {
+    // Adding zero turns -0.0 into 0.0.
+    std.f64.round(x * 10.0) / 10.0 + 0.0
+}
+
+priv fn clip_float(text: str) -> Option<f64> {
+    let x = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(x) {
+        .Some(x)
+    } else {
+        .None
+    }
+}
+
+// ffprobe writes a rate as "60/1", and "0/0" when it doesn't know.
+priv fn clip_rate(text: str) -> Option<f64> {
+    let parts = std.text.split(text, "/")
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(frames) = clip_float(parts[0]) else { return .None }
+    let .Some(seconds) = clip_float(parts[1]) else { return .None }
+    if frames > 0.0 && seconds > 0.0 {
+        .Some(frames / seconds)
+    } else {
+        .None
+    }
+}
+
+priv fn clip_text(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(field) = node.get(key) else { return .None }
+    field.as_str()
+}
+
+priv fn clip_count(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(field) = node.get(key) else { return .None }
+    field.as_u64()
+}
+
+priv fn clip_parse_probe(json: str) -> ClipInfo fails { BenchError } {
+    let doc = std.json.Doc.parse(json) catch { _ => fail BenchError.Tool { why: "ffprobe did not answer with json" } }
+    let root = doc.root()
+    let video: Option<ClipVideo> = .None
+    let audio: Option<str> = .None
+    if root.get("streams") is .Some(streams) {
+        for i in 0..streams.len() {
+            let .Some(stream) = streams.at(i) else { continue }
+            let kind = clip_text(stream, "codec_type") ?? ""
+            let codec = clip_text(stream, "codec_name") ?? "unknown"
+            if kind == "video" && video.is_none() {
+                let .Some(width) = clip_count(stream, "width") else { continue }
+                let .Some(height) = clip_count(stream, "height") else { continue }
+                let rate = clip_text(stream, "avg_frame_rate") ?? ""
+                video = .Some(ClipVideo { width, height, fps: clip_rate(rate), codec })
+            } else if kind == "audio" && audio.is_none() {
+                audio = .Some(codec)
+            }
+        }
+    }
+    let duration: Option<f64> = match root.get("format") {
+        .Some(container) => clip_float(clip_text(container, "duration") ?? ""),
+        .None => .None,
+    }
+    let .Some(picture) = video else {
+        fail BenchError.Input { why: "the recording has no video" }
+    }
+    let .Some(audio_codec) = audio else {
+        fail BenchError.Input { why: "the recording has no audio" }
+    }
+    let .Some(duration_s) = duration else {
+        fail BenchError.Input { why: "the recording has no duration; remux it and try again" }
+    }
+    ClipInfo { duration_s, width: picture.width, height: picture.height, fps: picture.fps, video_codec: picture.codec.clone(), audio_codec: audio_codec.clone() }
+}
+
+// One command for both streams, so they share a time base that starts at zero.
+priv fn clip_window(recording: str, window: u64, start_s: f64) -> Ran needs { Commands } fails { BenchError } {
+    clip_run("ffmpeg", ["-hide_banner", "-nostats", "-nostdin", "-ss", std.text.fmt_f64_fixed(start_s, 3), "-t", "$window", "-i", "file:$recording", "-filter_complex", "[0:v:0]crop=iw/8:ih/8,format=yuv420p,signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=-[v];[0:a:0]silencedetect=noise=-30dB:duration=0.5[a]", "-map", "[v]", "-map", "[a]", "-f", "null", "-"], 600)?
+}
+
+/// The number that follows `key` on a line of ffmpeg output.
+priv fn mark_after(line: str, key: str) -> Option<f64> {
+    let at = line.find(key) catch { NotFound => return .None }
+    let words = std.text.split(line[at + key.len()..line.len()].trim(), " ")
+    clip_float(words[0])
+}
+
+// A window that opens bright has no onset for that flash.
+priv fn mark_flashes(stdout: str) -> Vec<f64> {
+    let onsets: Vec<f64> = []
+    let at: Option<f64> = .None
+    let dark = false
+    for line in stdout.lines() {
+        if line.starts_with("frame:") {
+            at = mark_after(line, "pts_time:")
+        } else if mark_after(line, "lavfi.signalstats.YAVG=") is .Some(level) {
+            if level < 128.0 {
+                dark = true
+            } else {
+                if at is .Some(t) && dark {
+                    onsets.push(t)
+                }
+                dark = false
+            }
+        }
+    }
+    onsets
+}
+
+// A beep is where silence ends. ffmpeg also ends the silence when its input ends.
+priv fn mark_beeps(stderr: str, span: f64) -> Vec<f64> {
+    let beeps: Vec<f64> = []
+    for line in stderr.lines() {
+        if mark_after(line, "silence_end:") is .Some(t) {
+            if t < span - 0.05 {
+                beeps.push(t)
+            }
+        }
+    }
+    beeps
+}
+
+priv fn mark_size(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0 - x
+    } else {
+        x
+    }
+}
+
+/// Sound minus picture in ms for each flash with a beep less than 1 s away.
+priv fn mark_pair(flashes: Vec<f64>, beeps: Vec<f64>, span: f64) -> Vec<f64> {
+    let offsets: Vec<f64> = []
+    for flash in flashes {
+        // Too near an edge, the matching beep may be cut off.
+        if flash < 1.0 || flash > span - 1.1 {
+            continue
+        }
+        let best: f64 = 1.0
+        for beep in beeps {
+            let gap = beep - flash
+            if mark_size(gap) < mark_size(best) {
+                best = gap
+            }
+        }
+        if mark_size(best) < 1.0 {
+            offsets.push(best * 1000.0)
+        }
+    }
+    offsets
+}
+
+priv fn mark_point(ran: Ran, start_s: f64, span: f64, name: str) -> SyncPoint fails { BenchError } {
+    let flashes = mark_flashes(ran.stdout)
+    let beeps = mark_beeps(ran.stderr, span)
+    let offsets = mark_pair(flashes, beeps, span)
+    if offsets.len() < 3 {
+        fail BenchError.Input { why: "too few markers in the $name window: ${flashes.len()} flashes, ${beeps.len()} beeps, ${offsets.len()} pairs, and 3 pairs are needed. The marker clip must be visible in the centre and audible" }
+    }
+    let middle = median(offsets) ?? offsets[0]
+    let low: f64 = offsets[0]
+    let high: f64 = offsets[0]
+    for x in offsets {
+        if x < low {
+            low = x
+        }
+        if x > high {
+            high = x
+        }
+    }
+    SyncPoint { at_s: clip_round(start_s + span / 2.0), offset_ms: clip_round(middle), min_ms: clip_round(low), max_ms: clip_round(high), markers: offsets.len() }
+}

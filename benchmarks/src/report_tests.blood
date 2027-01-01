@@ -1,0 +1,333 @@
+namespace ghost_bench
+
+priv fn table_test_sample(t_ms: u64, cpu_pct: f64) -> Sample {
+    Sample { t_ms, processes: 1, cpu_pct, rss_mb: 300.0, system_cpu_pct: 4.0, gpu_pct: .None, gpu_encoder_pct: .None, gpu_memory_mb: .None, process_gpu_pct: .None, process_encoder_pct: .None, process_gpu_memory_mb: .None }
+}
+
+priv fn table_test_workload() -> Workload {
+    Workload { id: "desk-1", width: 1920, height: 1080, fps: 60, source: "marker clip", crop: "none", overlay: "none", audio: "desktop", video_encoder: "h264", audio_encoder: "aac", container: "mkv" }
+}
+
+priv fn table_test_run(phase: str) -> Run {
+    Run { schema: 1, app: "obs", app_version: "32.1", phase: phase.clone(), workload: table_test_workload(), planned_seconds: 1800, settle_seconds: 15, interval_ms: 2000, elapsed_ms: 1_800_000, skipped_samples: 0, ended: "complete", cpus: 16, gpu: .None, missing: [] }
+}
+
+priv fn table_test_idle() -> Run {
+    let run = table_test_run("idle")
+    run.elapsed_ms = 600_000
+    run
+}
+
+priv fn table_test_gpu(index: u64, driver: str) -> Option<Gpu> {
+    .Some(Gpu { index, name: "RTX 4070", driver: driver.clone(), memory_mb: 12282 })
+}
+
+priv fn table_test_rows(dir: str, samples: Vec<Sample>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "$CSV_HEADER\n"
+    for s in samples {
+        text.push("${s.to_csv()}\n")
+    }
+    std.sys.write_text("$dir/samples.csv", text)?
+}
+
+priv fn table_test_frames(dir: str, rendered: Option<u64>, render_late: Option<u64>, encoded: Option<u64>, encode_missed: Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frames = Frames { source: "OBS Stats window", rendered, render_late, encoded, encode_missed }
+    std.sys.write_text("$dir/frames.json", std.json.encode(frames))?
+}
+
+priv fn table_test_file() -> Recording {
+    Recording { duration_s: 1900.0, width: 1920, height: 1080, fps: 60.0, video_codec: "h264", audio_codec: "aac" }
+}
+
+priv fn table_test_save(dir: str, run: Run, cpu_pct: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/run.json", std.json.encode(run))?
+    std.sys.write_text("$dir/samples.csv", "$CSV_HEADER\n${table_test_sample(2000, cpu_pct).to_csv()}\n")?
+}
+
+priv fn table_test_counts(dir: str, file: Recording) needs { std.sys.Fs } fails { std.sys.IoError } {
+    table_test_frames(dir, .Some(108000), .Some(3), .Some(108000), .Some(0))?
+    let sync = Sync { method: "markers", start_ms: 10.0, end_ms: 12.0, drift_ms: 2.0, frame_ms: .Some(16.7), start: .None, end: .None, recording: .Some(file.clone()) }
+    std.sys.write_text("$dir/sync.json", std.json.encode(sync))?
+}
+
+priv fn table_test_matching_set() needs { std.sys.Fs } fails { std.sys.IoError } {
+    table_test_save("/r/one", table_test_run("recording"), 40.8)?
+    table_test_save("/r/two", table_test_run("recording"), 43.0)?
+    table_test_save("/r/three", table_test_run("recording"), 41.2)?
+    for dir in ["/r/idle1", "/r/idle2", "/r/idle3"] {
+        table_test_save(dir, table_test_idle(), 5.0)?
+    }
+    for dir in ["/r/one", "/r/two", "/r/three"] {
+        table_test_counts(dir, table_test_file())?
+    }
+}
+
+priv fn table_test_refusal(dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    try {
+        let _ = report(dirs)?
+        "accepted"
+    } catch {
+        BenchError.Input { why } => why.clone(),
+        BenchError.Tool { why } => why.clone(),
+        std.sys.IoError { path, .. } => "io $path",
+    }
+}
+
+test "a cpu mean is weighted by each row's interval and memory is not" {
+    let first = table_test_sample(1000, 10.0)
+    first.rss_mb = 100.0
+    let samples: Vec<Sample> = []
+    samples.push(move first)
+    samples.push(table_test_sample(4000, 30.0))
+    assert stat_summary(samples, 0) == .Some(StatSummary { mean: 25.0, high: 30.0, count: 2 })
+    assert stat_summary(samples, 1) == .Some(StatSummary { mean: 200.0, high: 300.0, count: 2 })
+}
+
+test "the 95th percentile of a few values is the nearest rank" {
+    assert stat_p95([]) == .None
+    assert stat_p95([5.0]) == .Some(5.0)
+    assert stat_p95([2.0, 1.0]) == .Some(2.0)
+    let many: Vec<f64> = []
+    let top: u64 = 20
+    for i in 1..=top {
+        many.push(i.to_f64())
+    }
+    assert stat_p95(many) == .Some(19.0)
+}
+
+test "a metric nobody measured reads differently from zero" {
+    let s = table_test_sample(2000, 1.0)
+    s.gpu_pct = .Some(0.0)
+    let samples: Vec<Sample> = []
+    samples.push(move s)
+    assert table_metric(samples, 3) == "0.0 / 0.0"
+    assert table_metric(samples, 4) == "not measured"
+}
+
+test "partial coverage says how many samples the mean covers" {
+    let s = table_test_sample(2000, 1.0)
+    s.gpu_pct = .Some(50.0)
+    let samples: Vec<Sample> = []
+    samples.push(move s)
+    samples.push(table_test_sample(4000, 1.0))
+    assert table_metric(samples, 3) == "50.0 / 50.0 (1 of 2 samples)"
+    assert stat_spread([2.0], 3, 1, true) == "+2.0 (+2.0 to +2.0) from 1 of 3 runs"
+}
+
+test "frame counts show their share only when there is a total" {
+    assert table_frames(.Some(3), .Some(108000)) == "3 of 108000 (0.003%)"
+    assert table_frames(.Some(3), .None) == "3"
+    assert table_frames(.Some(0), .Some(0)) == "0 of 0"
+    assert table_frames(.None, .Some(5)) == "not measured"
+}
+
+test "three recordings and three idle runs make two groups with no warnings" {
+    provide { std.sys.MemFs } {
+        table_test_matching_set()?
+        let text = report(["/r/one", "/r/two", "/r/three", "/r/idle1", "/r/idle2", "/r/idle3"])?
+        assert text.contains("| Metric | obs 32.1 recording (3 runs) | obs 32.1 idle (3 runs) |")
+        assert text.contains("| CPU, % of one core | 41.2 (40.8 to 43.0) | 5.0 (5.0 to 5.0) |")
+        assert text.contains("| Late frames, % | 0.003 (0.003 to 0.003) | not applicable |")
+        assert text.contains("| Drift, ms | +2.0 (+2.0 to +2.0) | not applicable |")
+        assert text.contains("+2.0 ± 1 frame (16.7)")
+        assert text.contains("not applicable")
+        assert text.contains("## Check before comparing\n\nNothing stands out.\n")
+        assert text.ends_with("Compare them with the idle runs.\n")
+    }
+}
+
+test "every problem is listed before comparing, and unfinished runs stay out of groups" {
+    provide { std.sys.MemFs } {
+        let good = table_test_run("recording")
+        good.skipped_samples = 2
+        table_test_save("/r/good", good, 40.0)?
+        table_test_counts("/r/good", Recording { duration_s: 60.0, width: 1280, height: 720, fps: 30.0, video_codec: "h264", audio_codec: "aac" })?
+        let bad = table_test_run("recording")
+        bad.ended = "unfinished"
+        bad.elapsed_ms = 0
+        bad.workload.fps = 30
+        bad.missing = ["GPU: no driver"]
+        table_test_save("/r/bad", bad, 90.0)?
+        table_test_rows("/r/bad", [table_test_sample(2000, 90.0), table_test_sample(90_000, 90.0)])?
+        let text = report(["/r/good", "/r/bad"])?
+        assert text.contains("obs 32.1 recording, workload 1 (1 run) |")
+        assert text.contains("| Minutes sampled | 30.0 | 1.5 |")
+        for line in [
+            "- Workloads differ between runs: bad.",
+            "- bad: ended \"unfinished\", left out of Groups. Skipped samples are unknown.",
+            "- bad: recording sampled under 30 minutes.",
+            "- good: skipped samples: 2.",
+            "- bad: no frame counts.",
+            "- bad: no sync measurement.",
+            "- bad: GPU: no driver",
+            "- good: recording is 1280x720, the workload says 1920x1080.",
+            "- good: recording is 30.00 FPS, the workload says 60.",
+            "- good: recording is shorter than the sampled time.",
+            "- obs 32.1 recording, workload 1: fewer than 3 complete runs.",
+            "- obs 32.1 recording, workload 1: no complete idle run to compare with.",
+        ] {
+            assert text.contains(line)
+        }
+    }
+}
+
+test "an idle run alone asks for a recording, and no complete run means no groups" {
+    provide { std.sys.MemFs } {
+        table_test_save("/r/idle", table_test_run("idle"), 5.0)?
+        assert report(["/r/idle"])?.contains("- obs 32.1 idle: no complete recording run to compare with.")
+        let stopped = table_test_run("idle")
+        stopped.ended = "target exited"
+        table_test_save("/r/stopped", stopped, 5.0)?
+        assert report(["/r/stopped"])?.contains("No complete runs to group.")
+    }
+}
+
+test "missing and damaged run files are refused with the folder name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/a")?
+        assert table_test_refusal([]) == "report needs at least one run folder"
+        assert table_test_refusal(["/r/a"]) == "/r/a has no run.json"
+        std.sys.write_text("/r/a/run.json", "{")?
+        assert table_test_refusal(["/r/a"]) == "/r/a: run.json is damaged"
+        let old = table_test_run("idle")
+        old.schema = 2
+        std.sys.write_text("/r/a/run.json", std.json.encode(old))?
+        assert table_test_refusal(["/r/a"]) == "/r/a: run.json has an unknown schema"
+        std.sys.write_text("/r/a/run.json", std.json.encode(table_test_run("idle")))?
+        assert table_test_refusal(["/r/a"]) == "/r/a has no samples.csv"
+        std.sys.write_text("/r/a/samples.csv", "nonsense\n")?
+        assert table_test_refusal(["/r/a"]) == "/r/a: samples.csv has an unknown header"
+        table_test_save("/r/a", table_test_run("idle"), 1.0)?
+        std.sys.write_text("/r/a/frames.json", "[]")?
+        assert table_test_refusal(["/r/a"]) == "/r/a: frames.json is damaged"
+        table_test_counts("/r/a", table_test_file())?
+        std.sys.write_text("/r/a/sync.json", "")?
+        assert table_test_refusal(["/r/a"]) == "/r/a: sync.json is damaged"
+    }
+}
+
+test "a folder is refused twice, repeated names are numbered, and pipes are escaped" {
+    provide { std.sys.MemFs } {
+        let run = table_test_run("idle")
+        run.app = "a|b"
+        table_test_save("/x/run", run, 1.0)?
+        table_test_save("/y/run", run, 1.0)?
+        assert table_test_refusal(["/x/run", "/x/run/"]) == "/x/run/ is listed twice"
+        let text = report(["/x/run", "/y/run"])?
+        assert text.contains("| Metric | run #1 | run #2 |")
+        assert text.contains("| App | a\\|b 32.1 | a\\|b 32.1 |")
+        assert !text.contains("/x/")
+        table_test_save("/z/run #1", run, 1.0)?
+        let numbered = report(["/x/run", "/y/run", "/z/run #1"])?
+        assert numbered.contains("| Metric | run #2 | run #3 | run #1 |")
+        assert !numbered.contains("/x/")
+    }
+}
+
+test "another driver or no GPU data splits the group, but another index does not" {
+    provide { std.sys.MemFs } {
+        let run = table_test_run("recording")
+        run.gpu = table_test_gpu(0, "580.1")
+        table_test_save("/h/a", run, 1.0)?
+        run.gpu = table_test_gpu(0, "590.2")
+        table_test_save("/h/b", run, 1.0)?
+        run.gpu = table_test_gpu(1, "580.1")
+        table_test_save("/h/c", run, 1.0)?
+        run.gpu = .None
+        table_test_save("/h/d", run, 1.0)?
+        let text = report(["/h/a", "/h/b", "/h/c", "/h/d"])?
+        assert text.contains("| CPUs | 16 | 16 | 16 | 16 |")
+        assert text.contains("| GPU | RTX 4070, driver 580.1 | RTX 4070, driver 590.2 | RTX 4070, driver 580.1 | not measured |")
+        assert text.contains("| Metric | obs 32.1 recording, machine 1 (2 runs) | obs 32.1 recording, machine 2 (1 run) | obs 32.1 recording, machine 3 (1 run) |")
+        assert text.contains("- Hardware or GPU driver differs between runs: b, d.")
+    }
+}
+
+test "an unfinished run without rows has sampled no time" {
+    provide { std.sys.MemFs } {
+        let run = table_test_idle()
+        run.ended = "unfinished"
+        table_test_save("/u/a", run, 1.0)?
+        table_test_rows("/u/a", [])?
+        assert report(["/u/a"])?.contains("| Minutes sampled | 0.0 |")
+    }
+}
+
+test "groups say how much of their samples a partly measured metric covers" {
+    provide { std.sys.MemFs } {
+        for dir in ["/c/a", "/c/b"] {
+            table_test_save(dir, table_test_run("recording"), 1.0)?
+        }
+        let some = table_test_sample(2000, 1.0)
+        some.gpu_pct = .Some(50.0)
+        let partial: Vec<Sample> = []
+        partial.push(move some)
+        partial.push(table_test_sample(4000, 1.0))
+        table_test_rows("/c/a", partial)?
+        let first = table_test_sample(2000, 1.0)
+        first.gpu_pct = .Some(70.0)
+        let second = table_test_sample(4000, 1.0)
+        second.gpu_pct = .Some(70.0)
+        let full: Vec<Sample> = []
+        full.push(move first)
+        full.push(move second)
+        table_test_rows("/c/b", full)?
+        let text = report(["/c/a", "/c/b"])?
+        assert text.contains("| Whole GPU, % | 60.0 (50.0 to 70.0) (values in 75% of samples) |")
+        assert text.contains("- a: Whole GPU, % has values in only 1 of 2 samples.")
+        assert !text.contains("- b: Whole GPU, %")
+    }
+}
+
+test "a missing count and totals that cannot match the run are listed" {
+    provide { std.sys.MemFs } {
+        for dir in ["/f/late", "/f/missed", "/f/totals"] {
+            table_test_save(dir, table_test_run("recording"), 1.0)?
+        }
+        table_test_frames("/f/late", .Some(108000), .None, .Some(108000), .Some(0))?
+        table_test_frames("/f/missed", .Some(108000), .Some(0), .Some(108000), .None)?
+        table_test_frames("/f/totals", .Some(50000), .Some(0), .Some(200000), .Some(0))?
+        let text = report(["/f/late", "/f/missed", "/f/totals"])?
+        for line in [
+            "- late: no late-frame count.",
+            "- missed: no missed-encode count.",
+            "- totals: rendered total is 50000, but the sampled time needs about 108000. Were the counts reset before and read after sampling?",
+            "- totals: encoded total is 200000, but the sampled time needs about 108000. Were the counts reset before and read after sampling?",
+        ] {
+            assert text.contains(line)
+        }
+        assert !text.contains("- late: rendered total")
+        assert !text.contains("no frame counts.")
+    }
+}
+
+test "short or few idle runs and differing intervals are listed" {
+    provide { std.sys.MemFs } {
+        let run = table_test_idle()
+        table_test_save("/i/a", run, 1.0)?
+        run.elapsed_ms = 594_000
+        run.interval_ms = 1000
+        table_test_save("/i/b", run, 1.0)?
+        let text = report(["/i/a", "/i/b"])?
+        assert text.contains("- b: idle sampled under 10 minutes.")
+        assert !text.contains("- a: idle sampled under 10 minutes.")
+        assert text.contains("- Sampling intervals differ between runs: b.")
+        assert text.contains("- obs 32.1 idle: fewer than 3 complete runs.")
+    }
+}
+
+test "different workloads are listed in full and number the group headings" {
+    provide { std.sys.MemFs } {
+        let run = table_test_run("recording")
+        table_test_save("/w/a", run, 1.0)?
+        run.workload.source = "game clip"
+        table_test_save("/w/b", run, 1.0)?
+        let text = report(["/w/a", "/w/b"])?
+        assert text.contains("- Workload 1: desk-1, 1920x1080 at 60 FPS, h264, mkv\n  - Source: marker clip\n")
+        assert text.contains("- Workload 2: desk-1, 1920x1080 at 60 FPS, h264, mkv\n  - Source: game clip\n")
+        assert text.contains("  - Audio encoder: aac")
+        assert text.contains("| Metric | obs 32.1 recording, workload 1 (1 run) | obs 32.1 recording, workload 2 (1 run) |")
+        assert text.contains("- Workloads differ between runs: b.")
+    }
+}
