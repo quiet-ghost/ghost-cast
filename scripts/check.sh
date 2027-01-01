@@ -47,6 +47,15 @@ else
     printf 'skipped: actionlint is not installed\n'
 fi
 
+step 'pr check tests'
+if command -v python3 >/dev/null; then
+    python3 -I -B tests/check-pr.py
+elif [[ ${CI-} == true ]]; then
+    die "python3 is missing"
+else
+    printf 'skipped: python3 is not installed\n'
+fi
+
 step 'blood check'
 blood check
 step 'blood lint'

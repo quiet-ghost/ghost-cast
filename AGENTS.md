@@ -10,14 +10,39 @@ updates. Don't describe capture, recording, or streaming as shipped until they w
 - Use the [Ghost Cast Linear project](https://linear.app/quietghost-dev/project/ghost-cast-682e4d6c5aab).
   Read the issue, acceptance criteria, and blockers first. Reuse existing issues.
   If Linear is unavailable, say so rather than inventing IDs or status changes.
+- Before coding, and again before opening a PR, recheck the issue's scope and
+  acceptance criteria. Then search open and closed GitHub issues and PRs with
+  `gh issue list --state all --search "..."` and
+  `gh pr list --state all --search "..."`. Link matches and explain how this work
+  differs. If it duplicates one, stop and say so.
+- Keep Linear current. Set In Progress before coding and post brief progress. At
+  handoff, record actual check results and what remains. Keep private paths,
+  machine details, and secrets out of Linear and public text.
 - For implementation work, use one short-lived branch per issue in its own Git
-  worktree, based on `master`. Reuse the assigned worktree if one exists. Example:
-  `DEV-1296-linux-capture`. Check `git worktree list` and `git status` first.
+  worktree under `~/dev/worktrees/`, based on up-to-date `master`. Example:
+  `~/dev/worktrees/ghost-cast-DEV-123-linux-capture`. Reuse the assigned worktree
+  if one exists. Check `git worktree list` and `git status` first. Keep the
+  primary checkout on `master` and clean.
 - Target `master` with PRs. `dev` is a distribution channel, **not** a branch.
   Never rewrite `master`: dev versions count first-parent commits.
 - Reference the issue in the PR. Report checks, skips, and remaining blockers.
-  Mark work done only when its acceptance criteria are met. Don't commit, push,
-  merge, or publish unless requested.
+  Mark work Done only after merge, with its acceptance criteria met. Don't commit,
+  push, open PRs, merge, or publish unless requested.
+
+## Pull requests
+
+- Follow [CONTRIBUTING.md](CONTRIBUTING.md) and the PR template. Keep one logical
+  change per PR. Run `scripts/check-pr.py` before opening it, and report only
+  checks you actually ran.
+- Use closing words only when the PR finishes the whole issue. A branch name or
+  title holding the ID also links it in Linear, so check the issue's status after
+  merging partial work.
+- After merge, check the PR state and merge commit to confirm the change is on
+  `origin/master`. `git branch --merged` misses squash merges.
+- Then confirm your worktree has no uncommitted or unpushed work, and clean up only
+  what you created: `git worktree remove`, `git branch -d`, then the branch on
+  origin. In that order, `-d` can check a squash-merged branch against its upstream.
+- Never force cleanup. If a normal removal is refused, leave it and report why.
 
 ## Blood and architecture
 
@@ -46,9 +71,10 @@ blood run           # smoke-test the local CLI
 scripts/check.sh    # full checks before handing off code
 ```
 
-The full check runs Blood check, lint, tests, and `tests/update.sh`, which builds
-and exercises both Linux packages. Report skipped tools separately from passes.
-For docs-only changes, verify the referenced files, links, and commands instead.
+The full check runs Blood check, lint, tests, the PR check tests, and
+`tests/update.sh`, which builds and exercises both Linux packages. Report skipped
+tools separately from passes. For docs-only changes, verify the referenced files,
+links, and commands instead.
 
 ## Packaging and privacy
 

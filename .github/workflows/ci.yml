@@ -2,12 +2,20 @@ name: CI
 
 on:
   pull_request:
+    # edited reruns every check, so changing the title or description can't
+    # replace a failed result with a pass that skipped the tests.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [master]
   workflow_call:
 
 permissions:
   contents: read
+
+# A newer push or edit replaces the run in progress for the same PR.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -31,3 +39,8 @@ jobs:
         env:
           CI: "true"
         run: scripts/check.sh
+      # Reads the event file, so PR text never reaches the shell. Runs even if the
+      # checks above failed, to report everything at once.
+      - name: Check the PR title and description
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: python3 -I scripts/check-pr.py --event "$GITHUB_EVENT_PATH"

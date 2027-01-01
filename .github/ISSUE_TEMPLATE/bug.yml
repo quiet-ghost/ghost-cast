@@ -1,0 +1,47 @@
+name: Bug report
+description: Something is broken or behaves wrong.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing [issues](https://github.com/quiet-ghost/ghost-cast/issues?q=is%3Aissue) and [pull requests](https://github.com/quiet-ghost/ghost-cast/pulls?q=is%3Apr) first.
+        Leave out stream keys, tokens, passwords, and private paths.
+  - type: checkboxes
+    id: searched
+    attributes:
+      label: Existing work
+      options:
+        - label: I searched open and closed issues and pull requests.
+          required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Include what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The build version the app prints (`--version`), or the commit you ran.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: For example, your distro and desktop.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Remove secrets and private paths first.
