@@ -986,4 +986,176 @@ for latest in v0.9.0 none; do
         fail "the release was not published after $latest"
 done
 pass "stable releases only go forward"
+
+# The rest walks a first and a second dev release through the real scripts, the way
+# the Dev build workflow runs them: a key with a password, then publish.sh.
+# shellcheck disable=SC2016 # the dollar sign is part of the password
+locked_password='throwaway $words "and" \ signs'
+printf '%s\n%s\n' "$locked_password" "$locked_password" |
+    minisign -G -p "$tmp/keys/locked.pub" -s "$tmp/keys/locked.key" >/dev/null 2>&1
+locked=$(sed -n 2p "$tmp/keys/locked.pub")
+live_feed="$tmp/feed/live"
+live_channels="$tmp/live-channels.json"
+jq -n --arg feed "file://$live_feed" --arg key "$locked" --arg spare "${public[other]}" \
+    '{stable: {feed: "", keys: []}, dev: {feed: $feed, keys: [$key, $spare]}}' >"$live_channels"
+
+v20=0.0.0-dev.20
+v21=0.0.0-dev.21
+sign_locked() { # VERSION PASSWORD
+    run env MINISIGN_PASSWORD="$2" "$repo/scripts/sign.sh" --manifest "$(manifest_of "$1")" \
+        --secret-key "$tmp/keys/locked.key" --channels "$live_channels"
+}
+for version in "$v20" "$v21"; do
+    must "$repo/scripts/package.sh" --version "$version" --out "$tmp/dist/$version" \
+        --channels "$live_channels" --commit 0123456789abcdef0123456789abcdef01234567
+done
+for wrong in '' wrong; do
+    sign_locked "$v20" "$wrong"
+    [[ $status != 0 ]] || fail "sign.sh accepted a wrong password"
+    [[ ! -e $(manifest_of "$v20").minisig ]] || fail "sign.sh left a signature"
+done
+for version in "$v20" "$v21"; do
+    sign_locked "$version" "$locked_password"
+    exits 0 "signing with a password"
+    lacks "$locked_password"
+done
+pass "a key with a password signs without a prompt"
+
+# A stand-in for gh that keeps the dev release in the feed folder.
+# An upload named in gh-broken fails after the old file is gone, as --clobber can.
+cat >"$tmp/fake-gh/gh" <<EOF
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "\$*" >>'$tmp/gh.log'
+feed='$live_feed'
+if [[ "\$1 \$2 \$3" == 'release create dev' ]]; then
+    [[ ! -e \$feed ]]
+    mkdir -p -- "\$feed"
+    exit
+fi
+[[ "\$1 \$3" == 'release dev' ]]
+if [[ ! -e \$feed ]]; then
+    echo 'release not found' >&2
+    exit 1
+fi
+case \$2 in
+    view) ls -- "\$feed" ;;
+    download)
+        [[ \$4 == --pattern && \$6 == --dir ]]
+        mkdir -p -- "\$7"
+        cp -- "\$feed/\$5" "\$7/"
+        ;;
+    upload)
+        [[ \$5 == --clobber ]]
+        rm -f -- "\$feed/\${4##*/}"
+        if [[ \${4##*/} == "\$(cat '$tmp/gh-broken')" ]]; then exit 1; fi
+        cp -- "\$4" "\$feed/"
+        ;;
+    edit) ;;
+    delete-asset) rm -- "\$feed/\$4" ;;
+    *) exit 1 ;;
+esac
+EOF
+: >"$tmp/gh-broken"
+cp -- "$repo/scripts/install-dev.sh" "$copy/scripts/"
+mkdir -p -- "$copy/packaging/linux"
+cp -- "$install_sh" "$copy/packaging/linux/"
+
+publish_dev() { # VERSION [REF]: the way the workflow does it, with the stand-in gh
+    jq '.dev.feed = "https://example.invalid/dev"' "$live_channels" >"$copy/release/channels.json"
+    rm -f -- "$tmp/gh.log"
+    [[ $(command -v gh) == "$tmp/fake-gh/gh" ]] || fail "gh is not the stand-in"
+    run env GITHUB_ACTIONS=true DEFAULT_BRANCH=master GITHUB_REF="${2:-refs/heads/master}" \
+        "$copy/scripts/publish.sh" --dir "$tmp/dist/$1"
+}
+install_dev() { # PREFIX
+    cp -- "$live_channels" "$copy/release/channels.json"
+    run "$copy/scripts/install-dev.sh" --prefix "$1"
+}
+gh_changes() { # the changes publish.sh made, without folders or notes
+    sed -n -E -e 's|^release (upload dev) .*/([^/ ]+) --clobber$|\1 \2|p' \
+        -e 's/^release (create dev --prerelease --latest=false) .*/\1/p' \
+        -e 's/^release (edit dev --draft=false --prerelease --latest=false) .*/\1/p' \
+        -e 's/^release (delete-asset .*)/\1/p' "$tmp/gh.log"
+}
+uploads() { # VERSION: the order that never points at a missing file
+    printf 'upload dev %s\n' "ghost-cast-dev-$1-linux-x86_64.tar.gz" \
+        ghost-cast-dev-linux-x86_64.json.minisig ghost-cast-dev-linux-x86_64.json
+    printf 'edit dev --draft=false --prerelease --latest=false\n'
+}
+
+publish_dev "$v20" refs/heads/topic
+exits 1 "publish from another branch"
+has "default branch"
+[[ ! -e $tmp/gh.log ]] || fail "publish.sh called gh from another branch"
+publish_dev "$v20"
+exits 0 "first dev publish"
+same "first publish" "create dev --prerelease --latest=false"$'\n'"$(uploads "$v20")" "$(gh_changes)"
+grep -q -F -- "Rolling development build $v20 from 0123456789abcdef0123456789abcdef01234567." "$tmp/gh.log" ||
+    fail "the release notes do not name the commit"
+pass "the first dev build makes a pre-release"
+
+live="$tmp/live"
+live_dev="$live/bin/ghost-cast-dev"
+live_root="$live/lib/ghost-cast-dev"
+manifest="$live_feed/ghost-cast-dev-linux-x86_64.json"
+archive="$live_feed/ghost-cast-dev-$v20-linux-x86_64.tar.gz"
+install_refused() { # MESSAGE
+    install_dev "$live"
+    exits 1 "install of a bad dev build"
+    has "$1"
+    [[ ! -e $live ]] || fail "the refused install left files"
+}
+printf ' ' >>"$manifest"
+install_refused "signature does not match"
+cp -- "$(manifest_of "$v20")" "$manifest"
+cp -- "$(archive_of "$v21")" "$archive"
+install_refused "for another version"
+cp -- "$(archive_of "$v20")" "$archive"
+mv -- "$archive" "$archive.away"
+install_refused "cannot download"
+mv -- "$archive.away" "$archive"
+install_dev "$live"
+exits 0 "verified install of the first dev build"
+lacks "without a signature"
+version_is "$live_dev" ghost-cast-dev "$v20"
+# After a rotation the feed can be signed by the second key in the checkout.
+jq '.dev.keys |= reverse' "$live_channels" >"$copy/release/channels.json"
+must "$copy/scripts/install-dev.sh" --prefix "$tmp/live-rotated"
+version_is "$tmp/live-rotated/bin/ghost-cast-dev" ghost-cast-dev "$v20"
+policy "$live_dev" auto
+start "$live_dev"
+exits 0 "first start of the published build"
+expect "$live_root" "$v20" "" ""
+pass "the published dev build installs only when verified"
+
+printf 'ghost-cast-dev-linux-x86_64.json\n' >"$tmp/gh-broken"
+publish_dev "$v21"
+[[ $status != 0 ]] || fail "publish.sh hid a failed upload"
+before=$(state "$live_root")
+start "$live_dev"
+exits 0 "start during a broken publish"
+same "state during a broken publish" "$before" "$(state "$live_root")"
+: >"$tmp/gh-broken"
+for old in 8 9 10 11 12; do
+    : >"$live_feed/ghost-cast-dev-0.0.0-dev.$old-linux-x86_64.tar.gz"
+done
+publish_dev "$v21"
+exits 0 "second dev publish"
+same "second publish" "$(
+    uploads "$v21"
+    printf 'delete-asset dev ghost-cast-dev-0.0.0-dev.%s-linux-x86_64.tar.gz --yes\n' 9 8)" "$(gh_changes)"
+start "$live_dev"
+exits 0 "start that finds the second build"
+has "$v20"
+expect "$live_root" "$v20" "" "$v21"
+start "$live_dev"
+exits 0 "start of the second build"
+has "$v21"
+expect "$live_root" "$v21" "$v20" ""
+publish_dev "$v20"
+exits 1 "publish of an older build"
+has "older than the published $v21"
+same "changes for an older build" "" "$(gh_changes)"
+pass "the next dev build reaches that install, also after a failed publish"
 printf 'all %s update tests passed\n' "$passed"

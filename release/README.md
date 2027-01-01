@@ -32,7 +32,7 @@ A feed is a flat https folder, one per channel, with no trailing slash. It holds
 
 Each channel has a minisign key pair and, optionally, a spare. The public keys and the feed URL are compiled into the program. No setting, environment variable or flag changes them. The signature is what's trusted; TLS is only transport. Updates use `curl` and `minisign`, never Blood's own crypto or TLS, which are unaudited.
 
-[`channels.json`](channels.json) is the only switch. A channel with an empty feed and no keys builds with updates off, and publishing refuses.
+[`channels.json`](channels.json) is the only switch. A channel with an empty feed and no keys builds with updates off, and publishing refuses. `scripts/channels.sh check` runs in CI and refuses a wrong feed, a malformed key or a key used twice.
 
 ## What an update checks
 
@@ -49,49 +49,86 @@ Any failure stops the update and leaves the installed versions as they were.
 
 The launcher switches to a pending version at the next normal start, never while the app is running. A new version gets two starts to confirm itself. On the third, the launcher goes back to the previous version and rejects the new one. An unconfirmed version is settled this way before a newer pending one is tried.
 
-## Turn a channel on
+## Turn the dev channel on
 
-Do this once per channel.
+Do this once. Merging step 4 publishes the first build, so the order matters.
 
-1. **Decide hosting.** Clients must be able to read the feed without signing in. `scripts/publish.sh` publishes only to GitHub Releases:
-   - stable: `https://github.com/<owner>/<repo>/releases/latest/download`
-   - dev: `https://github.com/<owner>/<repo>/releases/download/dev`
-
-   Another static host works for clients, but you'd have to upload the files yourself.
-2. **Make a key pair and a spare, offline.** Keep them outside the checkout. Use a different pair for each channel.
+1. **Make a key pair and a spare** on a trusted machine while it's offline. Use a separate terminal and close it after this step. `minisign` asks for a password without showing it. Use a different one for each key.
 
    ```sh
-   minisign -G -p ghost-cast-dev.pub -s ghost-cast-dev.key
-   minisign -G -p ghost-cast-dev-spare.pub -s ghost-cast-dev-spare.key
+   umask 077
+   mkdir ~/ghost-cast-keys && cd ~/ghost-cast-keys
+   minisign -G -p dev.pub -s dev.key
+   minisign -G -p dev-spare.pub -s dev-spare.key
    ```
 
-   Back up both secret keys and their passwords. The spare's secret key stays offline.
-3. **Add the public values** to `release/channels.json` in a reviewed change. A key is the line starting with `RW` in the `.pub` file.
+   Check that each secret key, its password and its public key belong together:
 
-   ```json
-   "dev": { "feed": "https://github.com/<owner>/<repo>/releases/download/dev", "keys": ["RW...", "RW..."] }
+   ```sh
+   echo test >test.txt
+   for name in dev dev-spare; do
+       minisign -S -s "$name.key" -m test.txt && minisign -V -p "$name.pub" -m test.txt
+   done
    ```
 
-4. **Add the secrets.** Create the GitHub environment `dev` or `stable` and limit it to the default branch. Require reviewers on `stable`. Store the whole secret key file and its password there:
+   Back up both `.key` files to offline storage, and keep the passwords somewhere else, such as a password manager. Check that the backup opens. Then, before you go online again, delete the working copy of the spare:
 
-   | Environment | Secret key | Password |
-   | --- | --- | --- |
-   | `dev` | `DEV_MINISIGN_SECRET_KEY` | `DEV_MINISIGN_PASSWORD` |
-   | `stable` | `STABLE_MINISIGN_SECRET_KEY` | `STABLE_MINISIGN_PASSWORD` |
+   ```sh
+   rm dev-spare.key
+   ```
 
-5. **Run the workflow** from the default branch: **Dev build** or **Stable release**.
+2. **Create the `dev` environment** and limit it to `master`:
 
-Installs built before this have no feed and never update. Install the first published build by hand, with the archive, manifest and signature from the feed:
+   ```sh
+   repo=quiet-ghost/ghost-cast
+   gh api -X PUT "repos/$repo/environments/dev" --input - <<'JSON'
+   {"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+   JSON
+   gh api -X POST "repos/$repo/environments/dev/deployment-branch-policies" -f name=master -f type=branch
+   ```
 
-```sh
-packaging/linux/install.sh --package ARCHIVE --manifest MANIFEST --key PUBKEY
-```
+   If it doesn't exist, the first run creates it without the branch limit. Leave immutable releases off in the repository settings. The dev release replaces its files.
+
+3. **Store the secrets** in that environment. The second command asks for the password and hides it:
+
+   ```sh
+   gh secret set DEV_MINISIGN_SECRET_KEY --repo "$repo" --env dev <~/ghost-cast-keys/dev.key
+   gh secret set DEV_MINISIGN_PASSWORD --repo "$repo" --env dev
+   gh secret list --repo "$repo" --env dev
+   ```
+
+   Then delete the working copy of `dev.key`. The offline backup stays.
+
+4. **Add the public keys** in a pull request, and update the install section of the [README](../README.md) to say the dev feed is live. The script sets the feed, and refuses secret keys and anything that isn't a public key. From the root of your checkout:
+
+   ```sh
+   scripts/channels.sh set-dev ~/ghost-cast-keys/dev.pub ~/ghost-cast-keys/dev-spare.pub
+   ```
+
+   Compare both `RW...` lines with your `.pub` files before you approve. **Merging publishes the first build.**
+
+5. **Check the result.** When the **Dev build** run is green, update your checkout and install from the feed:
+
+   ```sh
+   scripts/install-dev.sh
+   ghost-cast-dev --version
+   ```
+
+   After the next merge has published, run `ghost-cast-dev update`, then start it again. It should report the higher version.
+
+If a secret is missing or wrong, the run fails before it publishes anything. Fix the secret and rerun it.
+
+`scripts/install-dev.sh` downloads the manifest, signature and archive, and trusts only the keys in the checkout. Use it for the first install and to replace a build that has no feed: those never update.
+
+## Turn stable on
+
+Stable has never been set up. It works the same way, with its own keys, a `stable` environment that requires reviewers, and the secrets `STABLE_MINISIGN_SECRET_KEY` and `STABLE_MINISIGN_PASSWORD`. Its feed is `https://github.com/quiet-ghost/ghost-cast/releases/latest/download`. Add the feed and keys to `channels.json` by hand, then run `scripts/channels.sh check`. Releases start only from the **Stable release** workflow.
 
 ## Cut a build
 
 Publish only from the default branch, through the workflows.
 
-**Dev.** Once the channel is on, every push to `master` runs the **Dev build** workflow. You can also run it by hand. It publishes to a rolling pre-release tagged `dev`, never marked latest. It refuses to go backwards from the published manifest and keeps the 5 newest archives.
+**Dev.** Once the channel is on, every push to `master` runs the **Dev build** workflow. You can also run it by hand. It publishes to a rolling pre-release tagged `dev`, never marked latest. It refuses to go backwards from the published manifest and keeps the 5 newest archives. The `dev` tag stays on the first published commit; the release notes name the current one. If an upload fails partway, clients refuse the update until you rerun the workflow.
 
 **Stable.** Choose a new `X.Y.Z`, run the **Stable release** workflow with it and approve the run. It must be higher than the latest release, and the tag `vX.Y.Z` must not exist. The release is drafted with all files, then published as latest.
 
@@ -123,14 +160,14 @@ A build lists at most two public keys. `scripts/sign.sh` accepts a signature onl
 
 Say installs trust key A and spare B, and A must go (rotation or loss):
 
-1. Make a new pair C, offline.
-2. Change the channel's keys in `channels.json` from A, B to B, C.
-3. Replace the environment secrets with B's secret key and password.
-4. Publish a higher version. It is signed with B, which installs already trust.
+1. Make a new pair C, offline. Back it up and delete its working secret key, as in step 1 above.
+2. Replace the environment secrets with B's secret key and password. Until step 3 is merged, runs still sign with a key that installs trust.
+3. Change the keys from A, B to B, C in a pull request. For dev: `scripts/channels.sh set-dev B.pub C.pub`. It refuses a main key that installs don't trust.
+4. Merging publishes a higher dev version. For stable, release one. It is signed with B, which installs already trust.
 
 Keep signing with B for as long as you can. A machine that hasn't updated since the change still trusts only A and B.
 
-- **Both keys lost:** installed copies can't be updated. Users must reinstall a build with new keys.
+- **Both keys lost:** installed copies can't be updated. Users must reinstall a build with new keys. `set-dev` refuses this on purpose, so replace both keys in `channels.json` by hand and run `scripts/channels.sh check`. Replace the secrets before you merge.
 - **A key leaked:** remove it as above, without delay. Installs that haven't updated still trust it, and anyone who also controls what the feed serves could give them a build. Tell users, and check who can write to the feed.
 
 ## Known limits

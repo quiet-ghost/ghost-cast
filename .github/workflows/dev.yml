@@ -89,6 +89,10 @@ jobs:
             echo "::error::The DEV_MINISIGN_SECRET_KEY secret is empty."
             exit 1
           fi
+          if [ -z "$MINISIGN_PASSWORD" ]; then
+            echo "::error::The DEV_MINISIGN_PASSWORD secret is empty."
+            exit 1
+          fi
           key="$RUNNER_TEMP/minisign.key"
           trap 'rm -f -- "$key"' EXIT
           (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" >"$key")
